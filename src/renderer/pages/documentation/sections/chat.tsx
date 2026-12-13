@@ -27,10 +27,9 @@ export default function Chat() {
 
       <h2>Choosing a Model</h2>
       <p>
-        Each conversation has a model selector at the top. Click it to switch
-        between any configured model. The model is locked to the conversation
-        once you start chatting, so different conversations can use different
-        models simultaneously.
+        Choose a model below the message box before you send your first message.
+        Each conversation keeps its model. To work with another model, start a
+        new conversation or use the other panel.
       </p>
       <p>
         You need at least one provider connection configured in{" "}
@@ -127,6 +126,25 @@ export default function Chat() {
         You&apos;ll see a token usage indicator showing how much of the
         model&apos;s context window has been used, along with any context
         caching information.
+      </p>
+
+      <h2>Stopping and Retrying Replies</h2>
+      <p>
+        Select <strong>Stop</strong> to interrupt a reply. You can send a
+        follow-up in the same conversation. Any text already shown stays in the
+        chat.
+      </p>
+      <p>
+        If a message fails, choose <strong>Retry</strong> to resend it with its
+        attachments. Choose <strong>Dismiss</strong> to move on. If you send a
+        new message instead, an unanswered prompt stays visible in history and
+        Trident leaves it out of the new request.
+      </p>
+      <p>
+        If Google denies access to Gemini 2.5 Flash-Lite, Trident may offer{" "}
+        <strong>Retry with 3.5 Flash Lite</strong>. Choosing it resends the
+        message and switches this conversation to Gemini 3.5 Flash Lite for
+        future replies. Dismiss keeps the current model.
       </p>
 
       <h2>Initial Prompt</h2>

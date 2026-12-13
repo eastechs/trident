@@ -104,8 +104,7 @@ which your prompts pass through infrastructure controlled by Eastechs.
 
 Requires Node 24+ (see `.nvmrc`).
 
-The v0.5.0 macOS app requires macOS 13 Ventura or later. Official builds target
-Apple Silicon (arm64).
+Official builds require an Apple Silicon Mac running macOS 13 Ventura or later.
 
 ```bash
 npm ci

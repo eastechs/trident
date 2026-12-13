@@ -51,10 +51,9 @@ export default function Gallery() {
 
       <h2>AI-Generated Images</h2>
       <p>
-        Image generation is a two-step, picker-driven flow so you stay in
-        control of which model is used regardless of which model you&apos;re
-        chatting with:
+        You can use a different model for images than the one you use for chat.
       </p>
+
       <ol>
         <li>
           Ask any model in chat to generate, create, or make an image. You can
@@ -73,6 +72,18 @@ export default function Gallery() {
           images appear in the sidebar automatically.
         </li>
       </ol>
+      <p>
+        With a direct OpenAI connection, choose <strong>GPT Image 2</strong> and
+        set the quality. With a direct Google Gemini connection, choose{" "}
+        <strong>Nano Banana 2</strong>, <strong>Nano Banana 2 Lite</strong> or{" "}
+        <strong>Nano Banana Pro</strong> and set the resolution. Available
+        aspect ratios depend on the image model.
+      </p>
+      <p>
+        Check the prompt and name before selecting <strong>Generate</strong>. If
+        the name is already in use, Trident adds a number to the new filename so
+        the original image stays intact.
+      </p>
       <p>
         Generated images carry metadata about the prompt and settings that
         produced them, so you can always trace an image back to how it was made.

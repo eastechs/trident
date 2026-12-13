@@ -54,9 +54,8 @@ export default function GettingStarted() {
         . This is the core of collaboration in Trident: one model can draft a
         chapter, a plan, or a spec, and you can hand it to a different model
         (often from a different provider) for review, editing, or a second take.
-        Documents are written in Markdown and saved automatically, so attaching
-        one to chat gives the receiving model full context while you keep
-        working.
+        Save your Markdown document before attaching it so the model receives
+        your latest edits.
       </p>
 
       <h2>Your Data</h2>
@@ -65,9 +64,9 @@ export default function GettingStarted() {
         stored locally on your computer in a <code>Trident</code> folder in your
         home directory (<code>~/Trident/</code>). Trident does not sync that
         library to its own cloud service. Your chosen provider receives your
-        prompts and attachments. Semantic indexing uses OpenAI separately, even
-        when you chat with another provider. See Open Source for details about
-        network requests.
+        prompts and attachments. When enabled, semantic indexing uses OpenAI
+        separately, even when you chat with another provider. See Open Source
+        for details about network requests.
       </p>
 
       <h2>Supported AI Providers</h2>
@@ -75,9 +74,9 @@ export default function GettingStarted() {
       <ul>
         <li>
           <strong>Direct APIs</strong> &mdash; Anthropic, OpenAI, and Google
-          Gemini, using your own API key for each. Trident lists whatever
-          chat-capable models your key has access to, so new releases appear as
-          soon as the provider offers them.
+          Gemini, using your own API key for each. Trident lists chat models
+          reported by the provider. Your account may need prior access to use a
+          listed model.
         </li>
         <li>
           <strong>Cloud platforms</strong> &mdash; Amazon Bedrock, Google Vertex

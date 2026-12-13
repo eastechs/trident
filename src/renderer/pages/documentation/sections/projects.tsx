@@ -47,14 +47,23 @@ export default function Projects() {
           automatically sent to both chat panels when you first open the
           project. Useful for setting context or instructions for the AI.
         </li>
+        <li>
+          <strong>Default agent</strong> (optional) — Choose a starting model or
+          keep the panel default.
+        </li>
+        <li>
+          <strong>Semantic search</strong> — On by default. With an OpenAI key
+          configured, indexing sends document text, image names and generation
+          prompts to OpenAI, even if you chat with another provider. Turn it off
+          here or in <strong>Project Settings</strong> to stop new automatic
+          indexing.
+        </li>
       </ul>
       <p>
         All project files are stored locally on your computer in{" "}
         <code>~/Trident/Projects/</code>. Each project gets its own folder
         containing its documents and images. Chat and image requests share the
-        relevant content with the provider you select. If you enable semantic
-        indexing and configure an OpenAI key, Trident also sends document text,
-        image names and generation prompts to OpenAI for indexing.
+        relevant content with the provider you select.
       </p>
 
       <Alert className="my-6">
@@ -111,6 +120,20 @@ export default function Projects() {
         whichever model created it, and only the <code>last_edited_by</code>
         metadata changes to record the handoff. That&apos;s the mechanism behind
         multi-model collaboration on a single document.
+      </p>
+
+      <h2>Duplicating a Project</h2>
+      <p>
+        Open the project card menu and choose <strong>Duplicate</strong>. The
+        copy has its own documents and images and starts without the original
+        conversations. It points to the same workspace directory and keeps the
+        original default agent and <strong>Semantic search</strong> setting.
+      </p>
+      <p>
+        For copies made before 0.6.2, check{" "}
+        <strong>Project Settings &gt; Semantic search</strong>. Older copies may
+        have indexing enabled even if it was off in the original. Updating
+        Trident leaves existing settings unchanged.
       </p>
 
       <h2>Deleting a Project</h2>

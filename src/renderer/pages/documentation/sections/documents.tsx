@@ -74,22 +74,34 @@ export default function Documents() {
       <h2>Saving</h2>
       <ul>
         <li>
-          <strong>Manual save</strong> &mdash; press <kbd>Cmd+S</kbd> or click
-          the Save button. A status indicator shows &ldquo;Saving...&rdquo; then
-          a checkmark when complete.
+          <strong>Manual save</strong> — Press <kbd>Cmd+S</kbd> or select{" "}
+          <strong>Save</strong>. Look for <strong>Saved</strong> below the
+          editor.
         </li>
         <li>
-          <strong>Autosave</strong> &mdash; toggle autosave on to automatically
-          save 2 seconds after you stop typing. The autosave toggle is in the
-          editor toolbar.
+          <strong>Autosave</strong> — Use the switch below the editor to save
+          after you pause typing for two seconds.
         </li>
         <li>
-          <strong>Revert</strong> &mdash; click Revert to discard unsaved
-          changes and restore the last version saved in Trident.
+          <strong>Revert changes</strong> — Discard unsaved edits and restore
+          the last version saved in Trident. Use this before closing the tab if
+          you want to discard your edits.
         </li>
       </ul>
       <p>
-        Unsaved changes are indicated by an asterisk (*) on the document tab.
+        Closing a document tab saves pending edits. When you switch views,
+        Trident finishes saving first. If Autosave is off and you have unsaved
+        changes, you can confirm the save or cancel to keep editing.
+      </p>
+      <p>
+        If a save fails, the document stays open. Try saving again before
+        leaving the view.
+      </p>
+
+      <p>
+        If an AI edits the same document while you have unsaved changes in Chat,
+        choose Cancel to keep your draft open. Loading the AI’s saved version
+        discards your unsaved edits.
       </p>
 
       <h2>Tabs</h2>
