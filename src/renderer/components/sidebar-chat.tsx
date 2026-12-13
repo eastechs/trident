@@ -1,4 +1,8 @@
 import { useChat } from "@ai-sdk/react";
+import {
+  CURRENT_FLASH_LITE,
+  isFlashLiteAccessError,
+} from "../../main/ai/gemini-access";
 import { Link } from "react-router-dom";
 import {
   DefaultChatTransport,
@@ -74,6 +78,7 @@ import {
   ReasoningContent,
   ReasoningTrigger,
 } from "@/components/ai-elements/reasoning";
+import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   Popover,
@@ -205,11 +210,13 @@ interface SidebarChatProps {
   images: ImageData[];
   defaultModel?: string;
   lockedModel?: string | null;
+  onModelChanged: (model: string) => void;
   initialEffort?: EffortLevel;
   onEffortChange?: (effort: EffortLevel) => void;
   side?: "left" | "right";
   conversationVersion?: number;
   initialPrompt?: string;
+  onDocumentRenamed?: (id: string, name: string) => void;
   onDocumentEdited?: (documentId: string) => void;
   onDocumentCreated?: (
     documentId: string,
@@ -231,11 +238,13 @@ export function SidebarChat({
   images,
   defaultModel,
   lockedModel,
+  onModelChanged,
   initialEffort = "medium",
   onEffortChange,
   side,
   conversationVersion = 0,
   initialPrompt,
+  onDocumentRenamed,
   onDocumentEdited,
   onDocumentCreated,
   onImageCreated,
@@ -356,6 +365,8 @@ export function SidebarChat({
     selectedModelData?.supportsImages ?? false;
   const maxTokens = selectedModelData?.contextWindow ?? FALLBACK_CONTEXT_WINDOW;
 
+  const [historyError, setHistoryError] = useState(false);
+  const [historyRetry, setHistoryRetry] = useState(0);
   const [messagesLoaded, setMessagesLoaded] = useState(false);
   const [visibleChatError, setVisibleChatError] = useState("");
   const [activeImageGenerationIds, setActiveImageGenerationIds] = useState<
@@ -412,7 +423,23 @@ export function SidebarChat({
     // the pending GenerateImage call client-side. This helper detects that
     // and triggers the next agent turn automatically so the assistant can
     // acknowledge the generated image.
-    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
+    sendAutomaticallyWhen: ({ messages }) => {
+      if (!lastAssistantMessageIsCompleteWithToolCalls({ messages }))
+        return false;
+      const parts = messages.at(-1)?.parts ?? [];
+      const lastStep = parts.reduce(
+        (last, part, i) => (part.type === "step-start" ? i : last),
+        -1,
+      );
+      return parts
+        .slice(lastStep + 1)
+        .some(
+          (part) =>
+            isToolUIPart(part) &&
+            getToolName(part) === "GenerateImage" &&
+            part.state === "output-available",
+        );
+    },
     onError(error) {
       console.error(`Chat request failed for ${modelRef.current}:`, error);
       setVisibleChatError(formatChatError(error));
@@ -433,6 +460,14 @@ export function SidebarChat({
         if (output?.document_id) {
           if (toolName === "EditDocument") {
             onDocumentEdited?.(output.document_id as string);
+          } else if (
+            toolName === "RenameDocument" &&
+            typeof output.document_name === "string"
+          ) {
+            onDocumentRenamed?.(
+              output.document_id as string,
+              output.document_name,
+            );
           } else if (toolName === "CreateDocument") {
             onDocumentCreated?.(
               output.document_id as string,
@@ -454,6 +489,8 @@ export function SidebarChat({
     },
   });
 
+  const [switchingModel, setSwitchingModel] = useState(false);
+  const [switchFailed, setSwitchFailed] = useState(false);
   const isStreaming = status === "streaming" || status === "submitted";
   const isModelLocked = lockedModel != null || messages.length > 0;
   const hasNoProviders =
@@ -468,13 +505,17 @@ export function SidebarChat({
     selectedModelData == null;
   // A failed model-list fetch must not block a pinned conversation — sending
   // does not depend on that list, and selectedModelData already stands in.
-  const canChat = modelsLoaded && selectedModelData != null;
+  const canChat = messagesLoaded && modelsLoaded && selectedModelData != null;
   const chatErrorMessage = visibleChatError || formatChatError(chatError);
+  const offerFlashLiteRetry =
+    isFlashLiteAccessError(model, chatErrorMessage) &&
+    availableModels.some((candidate) => candidate.id === CURRENT_FLASH_LITE);
   const lastSendBodyRef = useRef<{
     document_ids: string[];
     image_ids: string[];
   } | null>(null);
   const clearChatError = useCallback(() => {
+    setSwitchFailed(false);
     setVisibleChatError("");
     clearError();
   }, [clearError]);
@@ -486,12 +527,20 @@ export function SidebarChat({
   // `setConversationUsage` state would only ever populate on conversation
   // load, so the chip would stay empty during a fresh chat session — which
   // is exactly the regression this replaces.
-  const conversationUsage = useMemo<UsageData>(() => {
+  const { conversationUsage, usedTokens } = useMemo(() => {
+    let contextTokens = 0;
     const accumulated: UsageData = {};
     for (const m of messages) {
-      const usage = (m as UIMessage & { metadata?: { usage?: UsageData } })
-        .metadata?.usage;
-      if (!usage) continue;
+      const metadata = m.metadata as
+        | { usage?: UsageData; contextTokens?: number }
+        | undefined;
+      const usage = metadata?.usage;
+      if (!usage || m.role !== "assistant") continue;
+      // Use just the last step for the gauge. Older saved messages only
+      // have whole-turn totals. Spend includes every step and turn.
+      contextTokens =
+        metadata.contextTokens ??
+        (usage.prompt_tokens ?? 0) + (usage.completion_tokens ?? 0);
       accumulated.prompt_tokens =
         (accumulated.prompt_tokens ?? 0) + (usage.prompt_tokens ?? 0);
       accumulated.completion_tokens =
@@ -505,12 +554,9 @@ export function SidebarChat({
       accumulated.reasoning_tokens =
         (accumulated.reasoning_tokens ?? 0) + (usage.reasoning_tokens ?? 0);
     }
-    return accumulated;
+    return { conversationUsage: accumulated, usedTokens: contextTokens };
   }, [messages]);
 
-  const usedTokens =
-    (conversationUsage.prompt_tokens ?? 0) +
-    (conversationUsage.completion_tokens ?? 0);
   const inputTokens = conversationUsage.prompt_tokens ?? 0;
   const outputTokens = conversationUsage.completion_tokens ?? 0;
   const contextUsage = useMemo(
@@ -541,19 +587,32 @@ export function SidebarChat({
   // numbers ride along on each message's metadata and are aggregated by
   // the conversationUsage useMemo above; nothing to accumulate here.
   useEffect(() => {
+    let cancelled = false;
     setMessagesLoaded(false);
+    setHistoryError(false);
     api_get<UIMessage[]>(
       `/api/projects/${projectId}/chat/messages?conversation_id=${conversationId}`,
     )
       .then((data) => {
-        setMessages(data as UIMessage[]);
+        if (cancelled) return;
+        setMessages(data);
         setMessagesLoaded(true);
       })
       .catch((err) => {
+        if (cancelled) return;
         console.error(err);
-        setMessagesLoaded(true);
+        setHistoryError(true);
       });
-  }, [projectId, conversationId, conversationVersion, setMessages]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    projectId,
+    conversationId,
+    conversationVersion,
+    setMessages,
+    historyRetry,
+  ]);
 
   // Auto-send initial prompt only after messages have loaded (prevents the
   // message-loader's setMessages([]) from wiping the optimistic user message
@@ -697,12 +756,34 @@ export function SidebarChat({
     [clearChatError, sendMessage, selectedDocumentIds, selectedImageIds],
   );
 
-  const handleRetryLastMessage = useCallback(() => {
+  async function handleRetryLastMessage() {
+    if (switchingModel || isStreaming) return;
+    // Only change a pinned conversation on an explicit, same-provider retry.
+    if (offerFlashLiteRetry) {
+      setSwitchFailed(false);
+      setSwitchingModel(true);
+      try {
+        await api_patch(
+          `/api/projects/${projectId}/conversations/${conversationId}`,
+          {
+            model: CURRENT_FLASH_LITE,
+          },
+        );
+        modelRef.current = CURRENT_FLASH_LITE;
+        setModel(CURRENT_FLASH_LITE);
+        onModelChanged(CURRENT_FLASH_LITE);
+      } catch {
+        setSwitchFailed(true);
+        return;
+      } finally {
+        setSwitchingModel(false);
+      }
+    }
     clearChatError();
     void regenerate({
       body: lastSendBodyRef.current ?? { document_ids: [], image_ids: [] },
     });
-  }, [clearChatError, regenerate]);
+  }
 
   // Lock the input while the user has an unfulfilled prompt: an
   // unanswered AskQuestions or a pending GenerateImage call awaiting
@@ -1038,30 +1119,55 @@ export function SidebarChat({
       </Conversation>
 
       <div className="px-2 pb-2">
+        {historyError && (
+          <Alert variant="destructive">
+            <AlertCircleIcon />
+            <AlertTitle>Couldn’t load this conversation</AlertTitle>
+            <AlertDescription>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => setHistoryRetry((value) => value + 1)}
+              >
+                <RotateCcwIcon /> Retry
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
         {chatErrorMessage && (
           <Alert variant="destructive" className="mb-2 rounded-lg">
             <AlertCircleIcon className="size-4" />
             <AlertTitle>Message failed</AlertTitle>
             <AlertDescription className="space-y-2">
-              <p className="break-words">{chatErrorMessage}</p>
+              <p className="break-words">
+                {switchFailed
+                  ? "Couldn’t switch models. Please try again."
+                  : offerFlashLiteRetry
+                    ? "This account can’t use Gemini 2.5 Flash-Lite. Retrying switches this chat to Gemini 3.5 Flash Lite."
+                    : chatErrorMessage}
+              </p>
               <div className="flex flex-wrap gap-2">
-                <button
+                <Button
+                  variant="outline"
+                  size="xs"
                   type="button"
                   onClick={handleRetryLastMessage}
-                  disabled={isStreaming}
-                  className="border-destructive/30 text-destructive hover:bg-destructive/10 inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={isStreaming || switchingModel}
                 >
                   <RotateCcwIcon className="size-3" />
-                  Retry
-                </button>
-                <button
+                  {offerFlashLiteRetry ? "Retry with 3.5 Flash Lite" : "Retry"}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
                   type="button"
                   onClick={clearChatError}
-                  className="border-border text-muted-foreground hover:bg-muted inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium"
+                  disabled={switchingModel}
                 >
                   <XIcon className="size-3" />
                   Dismiss
-                </button>
+                </Button>
               </div>
             </AlertDescription>
           </Alert>
@@ -1136,7 +1242,7 @@ export function SidebarChat({
                           ? "Answer the questions above to continue..."
                           : "Ask anything..."
                       }
-                      disabled={questionsLocked}
+                      disabled={questionsLocked || switchingModel}
                     />
                   </PromptInputBody>
                   <PromptInputFooter>
@@ -1437,7 +1543,9 @@ export function SidebarChat({
                       <PromptInputSubmit
                         status={status}
                         onStop={handleStop}
-                        disabled={!isStreaming && questionsLocked}
+                        disabled={
+                          switchingModel || (!isStreaming && questionsLocked)
+                        }
                       />
                     </div>
                   </PromptInputFooter>

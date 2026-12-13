@@ -42,7 +42,7 @@ architecture.
   search a project by meaning rather than keyword.
 - **Image generation** and a gallery with per-image metadata.
 - **Live cost tracking.** Per-turn spend including cache reads and writes,
-  priced from a continuously refreshed rate table.
+  priced from a rate table refreshed on launch.
 
 ## AI providers
 
@@ -86,8 +86,7 @@ Background requests include:
 | Destination | Purpose | Application data |
 | --- | --- | --- |
 | GitHub Releases and its download hosts | Update checks on launch and every 4 hours; downloading updates | Release metadata and installer requests; no workspace content or provider credentials |
-| `raw.githubusercontent.com` | Refreshing the model pricing table | No workspace content or provider credentials |
-| `models.dev` | Provider logos in the model picker | The requested provider logo; no workspace content or provider credentials |
+| `models.dev` | Model capabilities and pricing on launch, provider logos in the model picker | Catalog and logo requests without workspace content or provider credentials |
 
 These services receive ordinary network metadata such as your IP address and
 request headers. The updater also sends a locally generated, persistent

@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  dialog,
   ipcMain,
   Menu,
   nativeImage,
@@ -17,6 +18,8 @@ import { initSettings, getSetting } from "./settings.js";
 import { selectDirectory } from "./native/dialogs.js";
 import {
   attachExternalLinkHandlers,
+  SERVER_PORT,
+  rendererOrigin,
   openDocumentationWindow,
   setMainWindow,
 } from "./native/windows.js";
@@ -34,7 +37,6 @@ app.setAboutPanelOptions({
 });
 
 const isDev = !app.isPackaged;
-const SERVER_PORT = 19274;
 
 // Enable native OS right-click menu (Select All, Copy, Paste, Cut, spellcheck
 // suggestions, etc.) on every BrowserWindow.
@@ -69,27 +71,32 @@ async function createWindow() {
   setMainWindow(mainWindow);
   Menu.setApplicationMenu(buildMenu(mainWindow));
 
-  // Production loads the SPA from the same Express server. Use 127.0.0.1
-  // explicitly to match the loopback bind in server.ts and avoid any IPv4 vs
-  // ::1 ambiguity from `localhost` resolution.
-  const baseUrl = isDev
-    ? "http://localhost:5173"
-    : `http://127.0.0.1:${SERVER_PORT}`;
   const initialRoute = getSetting("onboardingCompleted") ? "/" : "/onboarding";
-  mainWindow.loadURL(baseUrl + initialRoute);
+  mainWindow.loadURL(rendererOrigin + initialRoute);
 
   if (isDev) {
     mainWindow.webContents.openDevTools({ mode: "detach" });
   }
 
   mainWindow.on("closed", () => {
+    setEnabledMenuActions([]);
     setMainWindow(null);
     mainWindow = null;
   });
 }
 
 // IPC handlers
-ipcMain.handle("get-server-auth", () => getServerAuth());
+ipcMain.handle("get-server-auth", (event) => {
+  const frame = event.senderFrame;
+  if (
+    !frame ||
+    frame !== event.sender.mainFrame ||
+    new URL(frame.url).origin !== rendererOrigin
+  ) {
+    throw new Error("Unexpected renderer");
+  }
+  return getServerAuth();
+});
 ipcMain.handle("select-directory", () => selectDirectory());
 ipcMain.handle("open-documentation", () => openDocumentationWindow());
 ipcMain.on("menu-set-enabled", (_event, actions: string[]) => {
@@ -132,7 +139,17 @@ app.whenReady().then(async () => {
   await initDatabase();
 
   // Start the Express server
-  await createServer(SERVER_PORT);
+  try {
+    await createServer(SERVER_PORT);
+  } catch (error) {
+    console.error("Failed to start the local server", error);
+    dialog.showErrorBox(
+      "Trident could not start",
+      "The local server could not start. Close any other copy of Trident and try again.",
+    );
+    app.quit();
+    return;
+  }
 
   // Register the updater IPC before any window loads, so the sidebar's first
   // query resolves rather than rejecting.
@@ -145,7 +162,7 @@ app.whenReady().then(async () => {
   initAutoUpdater();
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (!mainWindow) {
       createWindow();
     }
   });

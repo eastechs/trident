@@ -1,6 +1,8 @@
 import {
-  BrowserRouter,
-  Routes,
+  createBrowserRouter,
+  RouterProvider,
+  createRoutesFromElements,
+  Outlet,
   Route,
   useNavigate,
   useLocation,
@@ -113,22 +115,37 @@ function NotificationNavigator() {
 
 const root = createRoot(document.getElementById("app")!);
 
-root.render(
-  <BrowserRouter>
-    <NotificationNavigator />
-    <OnboardingGuard>
-      <Suspense fallback={null}>
-        <Routes>
-          <Route path="/" element={<Main />} />
-          <Route path="/projects/:id" element={<Project />} />
-          <Route path="/projects/:id/docs" element={<Docs />} />
-          <Route path="/projects/:id/gallery" element={<Gallery />} />
-          <Route path="/settings" element={<Settings />} />
-          <Route path="/onboarding" element={<Onboarding />} />
-          <Route path="/documentation" element={<Documentation />} />
-          <Route path="/about" element={<About />} />
-        </Routes>
-      </Suspense>
-    </OnboardingGuard>
-  </BrowserRouter>,
+// A data router lets both editor views hold navigation until pending
+// document writes finish. The onboarding guard stays mounted across routes.
+const router = createBrowserRouter(
+  createRoutesFromElements(
+    <Route
+      element={
+        <Suspense fallback={null}>
+          <Outlet />
+        </Suspense>
+      }
+    >
+      <Route path="/documentation" element={<Documentation />} />
+      <Route path="/about" element={<About />} />
+      <Route
+        element={
+          <>
+            <NotificationNavigator />
+            <OnboardingGuard>
+              <Outlet />
+            </OnboardingGuard>
+          </>
+        }
+      >
+        <Route path="/" element={<Main />} />
+        <Route path="/projects/:id" element={<Project />} />
+        <Route path="/projects/:id/docs" element={<Docs />} />
+        <Route path="/projects/:id/gallery" element={<Gallery />} />
+        <Route path="/settings" element={<Settings />} />
+        <Route path="/onboarding" element={<Onboarding />} />
+      </Route>
+    </Route>,
+  ),
 );
+root.render(<RouterProvider router={router} />);

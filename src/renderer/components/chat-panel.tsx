@@ -27,6 +27,7 @@ interface ChatPanelProps {
   // When set, force the panel to open this conversation (the chat tab) on
   // the next change. Used by the notification deep-link flow to swap the
   // left panel to the conversation that fired the notification.
+  onRequestHandled: (id: null) => void;
   requestedActiveId?: string | null;
   onConversationCreated: (conversation: ConversationData) => void;
   onConversationUpdated: (
@@ -36,6 +37,7 @@ interface ChatPanelProps {
   onConversationDeleted: (id: string) => void;
   onConversationsRefreshed: (conversations: ConversationData[]) => void;
   onActiveIdChanged: (side: "left" | "right", id: string | null) => void;
+  onDocumentRenamed?: (id: string, name: string) => void;
   onDocumentEdited?: (documentId: string) => void;
   onDocumentCreated?: (documentId: string, documentName: string) => void;
   onImageCreated?: (image: ImageData) => void;
@@ -98,12 +100,14 @@ export function ChatPanel({
   images,
   defaultModel,
   initialPrompt,
+  onRequestHandled,
   requestedActiveId,
   onConversationCreated,
   onConversationUpdated,
   onConversationDeleted,
   onConversationsRefreshed,
   onActiveIdChanged,
+  onDocumentRenamed,
   onDocumentEdited,
   onDocumentCreated,
   onImageCreated,
@@ -151,27 +155,17 @@ export function ChatPanel({
     onActiveIdChanged(side, activeConversationId);
   }, [activeConversationId, side, onActiveIdChanged]);
 
-  // Honor an externally requested active conversation (notification
-  // deep-link). Track the last id we applied so a manual switch doesn't
-  // get reverted when this effect re-runs. Defer applying until the
-  // requested conversation is present in `conversations` — otherwise
-  // the panel ends up on the chat tab with a null active conversation
-  // and silently flips back to history.
-  const lastAppliedRequestRef = useRef<string | null | undefined>(undefined);
-  useEffect(() => {
-    lastAppliedRequestRef.current = undefined;
-  }, [conversations]);
+  // Consume each deep link once, after its conversation is available.
   useEffect(() => {
     if (
       requestedActiveId &&
-      requestedActiveId !== lastAppliedRequestRef.current &&
       conversations.some((c) => c.id === requestedActiveId)
     ) {
-      lastAppliedRequestRef.current = requestedActiveId;
       setActiveConversationId(requestedActiveId);
       setActiveTab("chat");
+      onRequestHandled(null);
     }
-  }, [requestedActiveId, conversations]);
+  }, [requestedActiveId, conversations, onRequestHandled]);
 
   // Persist state changes to localStorage
   useEffect(() => {
@@ -333,6 +327,9 @@ export function ChatPanel({
               images={images}
               defaultModel={defaultModel}
               lockedModel={activeConversation?.model ?? null}
+              onModelChanged={(model) =>
+                onConversationUpdated(activeConversationId, { model })
+              }
               initialEffort={activeConversation?.effort ?? "medium"}
               onEffortChange={(effort) =>
                 onConversationUpdated(activeConversationId, { effort })
@@ -343,6 +340,7 @@ export function ChatPanel({
                   ? initialPrompt
                   : undefined
               }
+              onDocumentRenamed={onDocumentRenamed}
               onDocumentEdited={onDocumentEdited}
               onDocumentCreated={onDocumentCreated}
               onImageCreated={onImageCreated}

@@ -10,7 +10,7 @@ import {
 } from "react";
 
 export interface EditorHandle {
-  getMarkdown: () => string;
+  getMarkdown: () => string | undefined;
 }
 
 interface MilkdownEditorWrapperProps {
@@ -37,7 +37,7 @@ export const MilkdownEditorWrapper = forwardRef<
   });
 
   useImperativeHandle(ref, () => ({
-    getMarkdown: () => crepeRef.current?.getMarkdown() ?? "",
+    getMarkdown: () => crepeRef.current?.getMarkdown(),
   }));
 
   useEffect(() => {
@@ -72,14 +72,13 @@ export const MilkdownEditorWrapper = forwardRef<
       },
     });
 
-    crepeRef.current = crepe;
-
     crepe.create().then(() => {
       if (cancelled) {
         crepe.destroy();
         return;
       }
 
+      crepeRef.current = crepe;
       let lastMarkdown = crepe.getMarkdown();
       onReadyRef.current?.(lastMarkdown);
 

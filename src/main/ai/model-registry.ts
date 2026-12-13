@@ -21,6 +21,7 @@ import {
   resolveModelMetadata,
   type ModelPricing,
 } from "./model-catalog.js";
+import { LEGACY_FLASH_LITE, isFlashLiteAccessError } from "./gemini-access.js";
 
 export interface ModelInfo {
   // Persisted reference. Direct models retain their native IDs; gateway
@@ -54,6 +55,11 @@ const FETCH_TIMEOUT_MS = 8_000;
 const CACHE_TTL_MS = 5 * 60_000;
 
 const cache = new Map<ProviderKey, { at: number; models: ModelDescriptor[] }>();
+let flashLiteAccessDenied = false;
+
+export function recordModelAccessError(model: string, message: string) {
+  if (isFlashLiteAccessError(model, message)) flashLiteAccessDenied = true;
+}
 
 // Cache discovery results only; resolve current catalog metadata on every read.
 type ModelDescriptor = Pick<ModelInfo, "id" | "provider" | "name"> &
@@ -152,10 +158,18 @@ export async function fetchAvailableModels(): Promise<ModelInfo[]> {
     },
   );
 
-  return [...results.flat(), ...gatewayModels];
+  const direct = results.flat();
+  // Keep restricted models out of the automatic panel defaults. A confirmed
+  // access denial lasts for this session or until credentials change.
+  const legacy = direct.find((model) => model.id === LEGACY_FLASH_LITE);
+  const models = direct.filter((model) => model.id !== LEGACY_FLASH_LITE);
+  if (legacy && !flashLiteAccessDenied)
+    models.push({ ...legacy, name: legacy.name + " (prior access only)" });
+  return [...models, ...gatewayModels];
 }
 
 export function invalidateModelCache(provider?: ProviderId): void {
+  if (!provider || provider === "gemini") flashLiteAccessDenied = false;
   if (provider && isDirectProviderId(provider)) {
     cache.delete(provider);
   } else if (!provider) {
@@ -222,7 +236,7 @@ async function fetchForProvider(
   provider: ProviderKey,
 ): Promise<{ models: ModelDescriptor[]; isFallback: boolean }> {
   const key = getApiKey(provider);
-  if (!key) return { models: [], isFallback: false };
+  if (!key) return { models: [], isFallback: true };
 
   try {
     switch (provider) {

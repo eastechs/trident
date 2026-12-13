@@ -33,18 +33,15 @@ function serializeConversation(
 
 // ─── Index ─────────────────────────────────────────────────
 
-router.get("/", async (req: ProjectRequest, res) => {
+export async function listConversations(projectId: string) {
   const db = getDb();
   const projectConversations = await db
     .select()
     .from(conversations)
-    .where(eq(conversations.projectId, req.params.projectId))
+    .where(eq(conversations.projectId, projectId))
     .orderBy(desc(conversations.updatedAt));
 
-  if (projectConversations.length === 0) {
-    res.json([]);
-    return;
-  }
+  if (projectConversations.length === 0) return [];
 
   // Single GROUP BY query for message counts instead of one per conversation.
   const counts = await db
@@ -63,11 +60,13 @@ router.get("/", async (req: ProjectRequest, res) => {
 
   const countByConv = new Map(counts.map((c) => [c.conversationId, c.count]));
 
-  res.json(
-    projectConversations.map((conv) =>
-      serializeConversation(conv, countByConv.get(conv.id) ?? 0),
-    ),
+  return projectConversations.map((conv) =>
+    serializeConversation(conv, countByConv.get(conv.id) ?? 0),
   );
+}
+
+router.get("/", async (req: ProjectRequest, res) => {
+  res.json(await listConversations(req.params.projectId));
 });
 
 // ─── Store ─────────────────────────────────────────────────

@@ -1,13 +1,13 @@
 import { Router, type Request } from "express";
 import { experimental_generateImage as generateImageFn } from "ai";
-import { eq, and, desc, sql } from "drizzle-orm";
+import { eq, ne, and, desc, sql } from "drizzle-orm";
 import fs from "fs";
-import os from "os";
 import path from "path";
 import { shell } from "electron";
 import { getDb } from "../database.js";
 import { images, projects } from "../db/schema.js";
-import { safePathInside } from "../safe-paths.js";
+import { responseAbortSignal } from "../response-abort.js";
+import { safePathInside, renameWouldOverwrite } from "../safe-paths.js";
 import { getSetting, getApiKey } from "../settings.js";
 import { embedImage } from "../ai/embeddings.js";
 
@@ -16,7 +16,31 @@ const router = Router({ mergeParams: true });
 type ProjectRequest = Request<{ projectId: string }>;
 type ImageRequest = Request<{ projectId: string; imageId: string }>;
 
-// OpenAI image models (gpt-image-1, gpt-image-1.5, gpt-image-2) accept size in "WxH" and
+// Previous versions could save multiple generations to the same file.
+// Keep that file in place while another gallery entry still uses it.
+async function sharesImageFile(image: typeof images.$inferSelect) {
+  const others = await getDb()
+    .select({ path: images.path })
+    .from(images)
+    .where(
+      and(
+        eq(images.projectId, image.projectId),
+        ne(images.id, image.id),
+        sql`lower(${images.path}) = lower(${image.path})`,
+      ),
+    );
+  return others.some((other) => {
+    if (other.path === image.path) return true;
+    // Names differing only in case may refer to separate files on Linux.
+    const original = safePathInside("Trident/Projects", image.path, false);
+    const candidate = safePathInside("Trident/Projects", other.path, false);
+    return (
+      fs.existsSync(candidate) && !renameWouldOverwrite(original, candidate)
+    );
+  });
+}
+
+// OpenAI image models accept size in "WxH" and
 // only support specific resolutions. Map common aspect ratios to those.
 function sizeFromAspect(aspect: string): `${number}x${number}` {
   switch (aspect) {
@@ -45,6 +69,7 @@ function sizeFromAspect(aspect: string): `${number}x${number}` {
 
 router.post("/generate", async (req: ProjectRequest, res) => {
   const db = getDb();
+  const abortSignal = responseAbortSignal(res);
   const { prompt, name, model, size, quality } = req.body ?? {};
 
   if (typeof prompt !== "string" || !prompt.trim()) {
@@ -68,6 +93,13 @@ router.post("/generate", async (req: ProjectRequest, res) => {
     res.status(422).json({ error: "model is required" });
     return;
   }
+  if (/^gpt-image-1(?:-mini|\.5)?(?:-\d{4}-\d{2}-\d{2})?$/.test(model)) {
+    res.status(422).json({
+      error:
+        "This model has been retired. Choose GPT Image 2 to generate a new image.",
+    });
+    return;
+  }
   if (typeof size !== "string" || !size) {
     res.status(422).json({ error: "size is required" });
     return;
@@ -85,11 +117,6 @@ router.post("/generate", async (req: ProjectRequest, res) => {
     res.status(404).json({ error: "Project not found" });
     return;
   }
-
-  const abortController = new AbortController();
-  req.on("close", () => {
-    if (!res.writableEnded) abortController.abort();
-  });
 
   try {
     const isGemini = model.startsWith("gemini-");
@@ -118,7 +145,7 @@ router.post("/generate", async (req: ProjectRequest, res) => {
     const genOptions: Record<string, unknown> = {
       model: imageModel,
       prompt,
-      abortSignal: abortController.signal,
+      abortSignal,
     };
     if (isGemini) {
       // Gemini supports aspectRatio directly (e.g. '16:9', '3:2').
@@ -141,25 +168,54 @@ router.post("/generate", async (req: ProjectRequest, res) => {
     const result = await generateImageFn(
       genOptions as Parameters<typeof generateImageFn>[0],
     );
+    abortSignal.throwIfAborted();
     const generated = result.image;
     const mime = generated.mediaType ?? "image/png";
     const extension =
       mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
 
-    const dirPath = `${project.path}/images`;
-    const imagePath = `${dirPath}/${safeName}.${extension}`;
-    // Realpath the images dir before writing so a symlink at the leaf can't
-    // divert the write outside the project. safePathInside also mkdir's the
-    // boundary, so a separate fs.mkdirSync isn't needed.
-    const fullPath = safePathInside(dirPath, imagePath);
-
-    fs.writeFileSync(fullPath, generated.uint8Array);
+    // Generation can outlive a project rename or deletion. Resolve its
+    // current directory and reserve a distinct file even for concurrent runs.
+    const [current] = await db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, project.id));
+    if (!current) {
+      res.status(404).json({ error: "Project not found" });
+      return;
+    }
+    abortSignal.throwIfAborted();
+    const dirPath = `${current.path}/images`;
+    const reserved = await db
+      .select({ path: images.path })
+      .from(images)
+      .where(eq(images.projectId, project.id));
+    const occupied = new Set(reserved.map((row) => row.path.toLowerCase()));
+    abortSignal.throwIfAborted();
+    let imageName = safeName;
+    let imagePath = `${dirPath}/${imageName}.${extension}`;
+    for (let n = 2; ; n++) {
+      if (!occupied.has(imagePath.toLowerCase())) {
+        try {
+          fs.writeFileSync(
+            safePathInside(dirPath, imagePath),
+            generated.uint8Array,
+            { flag: "wx" },
+          );
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+      }
+      imageName = `${safeName} (${n})`;
+      imagePath = `${dirPath}/${imageName}.${extension}`;
+    }
 
     const [image] = await db
       .insert(images)
       .values({
         projectId: req.params.projectId,
-        name: safeName,
+        name: imageName,
         path: imagePath,
         mimeType: mime,
         createdBy: model,
@@ -196,7 +252,7 @@ router.post("/generate", async (req: ProjectRequest, res) => {
       },
     });
   } catch (err) {
-    if ((err as Error).name === "AbortError") {
+    if (abortSignal.aborted) {
       // Client closed the request mid-generation; nothing to send back.
       return;
     }
@@ -253,8 +309,7 @@ router.get("/:imageId", async (req: ImageRequest, res) => {
     return;
   }
 
-  // Realpath before serving so a symlink at the leaf can't be used to read
-  // arbitrary files via this endpoint.
+  // Check every managed path component before serving the file.
   let fullPath: string;
   try {
     fullPath = safePathInside(path.dirname(image.path), image.path);
@@ -275,7 +330,7 @@ router.get("/:imageId", async (req: ImageRequest, res) => {
 router.patch("/:imageId", async (req: ImageRequest, res) => {
   const db = getDb();
   const { name } = req.body;
-  if (!name) {
+  if (typeof name !== "string" || !name) {
     res.status(422).json({ error: "Name is required" });
     return;
   }
@@ -316,18 +371,27 @@ router.patch("/:imageId", async (req: ImageRequest, res) => {
         eq(sql`LOWER(${images.path})`, newImagePath.toLowerCase()),
       ),
     );
-  if (conflict.length > 0 && conflict[0].id !== image.id) {
+  if (conflict.some((row) => row.id !== image.id)) {
     res.status(409).json({
       error: `An image named '${safeName}' already exists.`,
     });
     return;
   }
 
+  const shared = await sharesImageFile(image);
   const oldFullPath = safePathInside(dir, image.path);
   const newFullPath = safePathInside(dir, newImagePath);
 
+  if (renameWouldOverwrite(oldFullPath, newFullPath)) {
+    res
+      .status(409)
+      .json({ error: `An image named '${safeName}' already exists.` });
+    return;
+  }
   if (fs.existsSync(oldFullPath)) {
-    fs.renameSync(oldFullPath, newFullPath);
+    if (shared)
+      fs.copyFileSync(oldFullPath, newFullPath, fs.constants.COPYFILE_EXCL);
+    else fs.renameSync(oldFullPath, newFullPath);
   }
 
   await db
@@ -360,19 +424,11 @@ router.delete("/:imageId", async (req: ImageRequest, res) => {
     return;
   }
 
-  const fullPath = path.join(os.homedir(), image.path);
-
-  if (getSetting("useTrash")) {
-    try {
-      await shell.trashItem(fullPath);
-    } catch {
-      /* file might not exist */
-    }
-  } else {
-    try {
-      fs.unlinkSync(fullPath);
-    } catch {
-      /* file might not exist */
+  if (!(await sharesImageFile(image))) {
+    const fullPath = safePathInside("Trident/Projects", image.path, false);
+    if (fs.lstatSync(fullPath, { throwIfNoEntry: false })) {
+      if (getSetting("useTrash")) await shell.trashItem(fullPath);
+      else fs.unlinkSync(fullPath);
     }
   }
 

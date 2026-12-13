@@ -627,7 +627,7 @@ export function isOpenAIGptVersionAtLeast(
 // Modern Claude IDs put the family before the version. Match the version
 // independently of family names so new families such as Fable inherit the
 // generation's capabilities. A dated snapshot suffix is not a minor version.
-function isClaudeVersionAtLeast(
+export function isClaudeVersionAtLeast(
   modelId: string,
   major: number,
   minor = 0,
@@ -733,11 +733,11 @@ export function logoSlugForFamily(
 }
 
 // Modern Claude families use adaptive thinking with the companion effort knob.
-// Fable requires this shape; legacy Claude 3.7 and 4.0/4.1 models instead take
+// Fable requires this shape; Claude 3.7 through 4.5 instead take
 // budget-based extended thinking.
 // Expects a capability model ID (see capabilityModelIdFor).
 export function supportsAdaptiveThinking(capabilityModelId: string): boolean {
-  return isClaudeVersionAtLeast(capabilityModelId, 4, 5);
+  return isClaudeVersionAtLeast(capabilityModelId, 4, 6);
 }
 
 // The installed Bedrock adapter selects Anthropic's request shape from the

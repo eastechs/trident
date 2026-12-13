@@ -64,9 +64,10 @@ export default function GettingStarted() {
         All Trident files &mdash; projects, documents, and images &mdash; are
         stored locally on your computer in a <code>Trident</code> folder in your
         home directory (<code>~/Trident/</code>). Trident does not sync that
-        library to its own cloud service. Prompts and attached content are sent
-        only when needed to the AI connection you choose, and provider secrets
-        are encrypted on-device.
+        library to its own cloud service. Your chosen provider receives your
+        prompts and attachments. Semantic indexing uses OpenAI separately, even
+        when you chat with another provider. See Open Source for details about
+        network requests.
       </p>
 
       <h2>Supported AI Providers</h2>

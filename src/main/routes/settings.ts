@@ -256,11 +256,7 @@ router.delete("/agent-instructions/:agent", (req, res) => {
     return;
   }
   const filePath = getInstructionsPath(req.params.agent);
-  try {
-    fs.unlinkSync(filePath);
-  } catch {
-    // File didn't exist
-  }
+  fs.rmSync(filePath, { force: true });
   res.json({ success: true });
 });
 

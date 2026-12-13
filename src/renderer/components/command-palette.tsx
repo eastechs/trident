@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   FileTextIcon,
@@ -115,6 +115,7 @@ export function CommandPalette({
   const [input, setInput] = useState("");
   const [semanticResults, setSemanticResults] =
     useState<SemanticResults | null>(null);
+  const searchId = useRef(0);
   const [searching, setSearching] = useState(false);
   const [noKey, setNoKey] = useState(false);
   const [searchError, setSearchError] = useState(false);
@@ -122,6 +123,7 @@ export function CommandPalette({
   // Reset transient state every time the palette opens, so the user
   // never sees stale results from a previous session.
   useEffect(() => {
+    searchId.current++;
     if (open) {
       setInput("");
       setSemanticResults(null);
@@ -129,11 +131,13 @@ export function CommandPalette({
       setNoKey(false);
       setSearchError(false);
     }
-  }, [open]);
+  }, [open, projectId]);
 
   // When the user edits the input after a semantic search ran, drop back
   // to name-match mode so they can keep typing without re-pressing Enter.
   const handleInputChange = useCallback((value: string) => {
+    searchId.current++;
+    setSearching(false);
     setInput(value);
     setSemanticResults(null);
     setNoKey(false);
@@ -152,6 +156,7 @@ export function CommandPalette({
   const runSemanticSearch = useCallback(async () => {
     const q = input.trim();
     if (!q || searching) return;
+    const requestId = ++searchId.current;
     setSearching(true);
     setNoKey(false);
     setSearchError(false);
@@ -160,8 +165,9 @@ export function CommandPalette({
         `/api/projects/${projectId}/search`,
         { query: q },
       );
-      setSemanticResults(result);
+      if (requestId === searchId.current) setSemanticResults(result);
     } catch (err) {
+      if (requestId !== searchId.current) return;
       if (isApiError(err) && err.status === 409) {
         setNoKey(true);
         setSemanticResults({ documents: [], images: [] });
@@ -171,7 +177,7 @@ export function CommandPalette({
         setSemanticResults({ documents: [], images: [] });
       }
     } finally {
-      setSearching(false);
+      if (requestId === searchId.current) setSearching(false);
     }
   }, [input, projectId, searching]);
 

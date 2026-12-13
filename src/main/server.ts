@@ -63,8 +63,9 @@ export async function createServer(port: number): Promise<void> {
   // on the LAN. Combined with the per-launch X-Trident-Auth secret above,
   // this restricts the API to processes running as the same user on this
   // machine that can read the live BrowserWindow's preload context.
-  return new Promise((resolve) => {
-    app.listen(port, "127.0.0.1", () => {
+  return new Promise((resolve, reject) => {
+    app.listen(port, "127.0.0.1", (error?: Error) => {
+      if (error) return reject(error);
       console.log(`Express server running on http://127.0.0.1:${port}`);
       resolve();
     });

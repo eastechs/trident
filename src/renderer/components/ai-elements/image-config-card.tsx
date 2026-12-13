@@ -1,3 +1,5 @@
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { authedFetch } from "@/lib/api";
 import { useCallback, useEffect, useState } from "react";
@@ -16,42 +18,6 @@ const imageModels: ImageModel[] = [
   {
     id: "gpt-image-2",
     name: "GPT Image 2",
-    provider: "openai",
-    dimensions: ["1:1", "3:2", "2:3"],
-    qualityOptions: [
-      { value: "low", label: "Low" },
-      { value: "medium", label: "Medium" },
-      { value: "high", label: "High" },
-    ],
-    qualityLabel: "Quality",
-  },
-  {
-    id: "gpt-image-1.5",
-    name: "GPT Image 1.5",
-    provider: "openai",
-    dimensions: ["1:1", "3:2", "2:3"],
-    qualityOptions: [
-      { value: "low", label: "Low" },
-      { value: "medium", label: "Medium" },
-      { value: "high", label: "High" },
-    ],
-    qualityLabel: "Quality",
-  },
-  {
-    id: "gpt-image-1",
-    name: "GPT Image 1",
-    provider: "openai",
-    dimensions: ["1:1", "3:2", "2:3"],
-    qualityOptions: [
-      { value: "low", label: "Low" },
-      { value: "medium", label: "Medium" },
-      { value: "high", label: "High" },
-    ],
-    qualityLabel: "Quality",
-  },
-  {
-    id: "gpt-image-1-mini",
-    name: "GPT Image 1 Mini",
     provider: "openai",
     dimensions: ["1:1", "3:2", "2:3"],
     qualityOptions: [
@@ -196,6 +162,7 @@ export function ImageConfigCard({
 
   const handleModelChange = useCallback(
     (modelId: string) => {
+      setError(null);
       setSelectedModelId(modelId);
       const model = imageModels.find((m) => m.id === modelId);
       if (model) {
@@ -282,7 +249,7 @@ export function ImageConfigCard({
         <label className="text-muted-foreground mb-1 block text-xs font-medium tracking-wide uppercase">
           Name
         </label>
-        <input
+        <Input
           type="text"
           value={editableName}
           onChange={(e) => setEditableName(e.target.value)}
@@ -300,13 +267,15 @@ export function ImageConfigCard({
           {imageModels.map((model) => {
             const isSelected = model.id === selectedModelId;
             return (
-              <button
+              <Button
+                variant="outline"
+                aria-pressed={isSelected}
                 key={model.id}
                 type="button"
                 onClick={() => handleModelChange(model.id)}
                 disabled={generating}
                 className={cn(
-                  "flex min-w-0 items-center gap-2 rounded-lg border p-2 text-left transition-colors disabled:opacity-60",
+                  "flex h-auto min-w-0 items-center gap-2 rounded-lg border p-2 text-left whitespace-normal transition-colors disabled:opacity-60",
                   isSelected
                     ? "border-green-500 bg-green-500/5 dark:border-green-400 dark:bg-green-400/5"
                     : "border-border hover:border-muted-foreground/30 hover:bg-accent/50",
@@ -346,7 +315,7 @@ export function ImageConfigCard({
                     {model.provider === "openai" ? "OpenAI" : "Google Gemini"}
                   </div>
                 </div>
-              </button>
+              </Button>
             );
           })}
         </div>
@@ -359,20 +328,22 @@ export function ImageConfigCard({
         </label>
         <div className="flex flex-wrap gap-1.5">
           {selectedModel.dimensions.map((dim) => (
-            <button
+            <Button
+              variant="outline"
+              aria-pressed={dim === selectedDimension}
               key={dim}
               type="button"
               onClick={() => setSelectedDimension(dim)}
               disabled={generating}
               className={cn(
-                "rounded-lg border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-60",
+                "h-7 rounded-lg border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-60",
                 dim === selectedDimension
                   ? "border-green-500 bg-green-500/10 text-green-700 dark:border-green-400 dark:bg-green-400/10 dark:text-green-300"
                   : "border-border text-muted-foreground hover:border-muted-foreground/30 hover:bg-accent/50",
               )}
             >
               {dim}
-            </button>
+            </Button>
           ))}
         </div>
       </div>
@@ -386,20 +357,22 @@ export function ImageConfigCard({
           {selectedModel.qualityOptions.map((opt) => {
             const isSelected = selectedQuality === opt.value;
             return (
-              <button
+              <Button
+                variant="outline"
+                aria-pressed={isSelected}
                 key={opt.value}
                 type="button"
                 onClick={() => setSelectedQuality(opt.value)}
                 disabled={generating}
                 className={cn(
-                  "rounded-lg border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-60",
+                  "h-7 rounded-lg border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-60",
                   isSelected
                     ? "border-green-500 bg-green-500/10 text-green-700 dark:border-green-400 dark:bg-green-400/10 dark:text-green-300"
                     : "border-border text-muted-foreground hover:border-muted-foreground/30 hover:bg-accent/50",
                 )}
               >
                 {opt.label}
-              </button>
+              </Button>
             );
           })}
         </div>
@@ -413,22 +386,25 @@ export function ImageConfigCard({
 
       {/* Actions */}
       <div className="flex justify-end gap-2">
-        <button
+        <Button
+          variant="ghost"
+          size="sm"
           type="button"
           onClick={onCancel}
           disabled={generating}
           className="text-muted-foreground hover:bg-accent rounded-lg px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-60"
         >
           Cancel
-        </button>
-        <button
+        </Button>
+        <Button
+          size="sm"
           type="button"
           onClick={handleSubmit}
           disabled={generating}
           className="bg-primary text-primary-foreground hover:bg-primary/90 rounded-lg px-4 py-1.5 text-sm font-semibold transition-colors disabled:opacity-60"
         >
           {generating ? "Generating…" : "Generate"}
-        </button>
+        </Button>
       </div>
     </div>
   );

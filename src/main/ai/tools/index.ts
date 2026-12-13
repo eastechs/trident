@@ -7,7 +7,8 @@ import readline from "readline";
 import ignore, { type Ignore } from "ignore";
 import { getDb } from "../../database.js";
 import { documents, images, projects } from "../../db/schema.js";
-import { safePathInside } from "../../safe-paths.js";
+import { buildFrontmatter, renameDocumentFile } from "../../document-files.js";
+import { safePathInside, renameWouldOverwrite } from "../../safe-paths.js";
 import { getApiKey } from "../../settings.js";
 import {
   embedDocument,
@@ -200,6 +201,7 @@ function scanFileForMatches(
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     rl.on("line", (line) => {
+      if (cappedOut || signal?.aborted) return;
       lineNum++;
       if (line.includes(query)) {
         matches.push({
@@ -214,6 +216,7 @@ function scanFileForMatches(
       }
     });
     rl.on("close", () => {
+      stream.destroy();
       signal?.removeEventListener("abort", onAbort);
       resolve(cappedOut);
     });
@@ -295,20 +298,33 @@ function buildWorkspaceTools(filesystemRoot: string) {
               message: `Path "${relPath}" is not a file.`,
             };
           }
-          const buf = fs.readFileSync(resolved);
-          const truncated = buf.length > READ_FILE_MAX_BYTES;
-          const content = (
-            truncated ? buf.subarray(0, READ_FILE_MAX_BYTES) : buf
-          ).toString("utf-8");
+          const fd = fs.openSync(resolved, "r");
+          const buf = Buffer.alloc(Math.min(stat.size, READ_FILE_MAX_BYTES));
+          let bytesRead = 0;
+          try {
+            while (bytesRead < buf.length) {
+              const count = fs.readSync(
+                fd,
+                buf,
+                bytesRead,
+                buf.length - bytesRead,
+                null,
+              );
+              if (count === 0) break;
+              bytesRead += count;
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+          const truncated = stat.size > bytesRead;
+          const content = buf.toString("utf-8", 0, bytesRead);
           const line_count = content.split("\n").length;
           return {
             status: "success",
             path: relPath,
             content,
             line_count,
-            ...(truncated
-              ? { truncated_bytes: buf.length - READ_FILE_MAX_BYTES }
-              : {}),
+            ...(truncated ? { truncated_bytes: stat.size - bytesRead } : {}),
           };
         } catch (err) {
           return { status: "error", message: (err as Error).message };
@@ -438,19 +454,6 @@ export function createTools(
     ? buildWorkspaceTools(filesystemRoot)
     : {};
 
-  function buildFrontmatter(
-    docId: string,
-    name: string,
-    createdBy: string,
-    lastEditedBy: string,
-  ): string {
-    const now = new Date().toISOString();
-    // JSON string syntax is valid YAML double-quoted scalar syntax. Quoting
-    // every user/model-derived value prevents colons, hashes, or future
-    // newline-bearing values from changing the frontmatter structure.
-    return `---\nuuid: ${JSON.stringify(docId)}\nname: ${JSON.stringify(name)}\ncreated_by: ${JSON.stringify(createdBy)}\nlast_edited_by: ${JSON.stringify(lastEditedBy)}\nupdated_at: ${JSON.stringify(now)}\n---\n`;
-  }
-
   return {
     AskQuestions: tool({
       description:
@@ -516,8 +519,9 @@ export function createTools(
           };
         }
 
-        // Prefer semantic search when an OpenAI key is configured and the
-        // project allows embeddings. Falls through to ILIKE on any failure.
+        // Semantic matches supplement names. Older and copied documents
+        // may have no index, even when indexing is enabled now.
+        let semantic: Awaited<ReturnType<typeof searchProject>> = [];
         if (getApiKey("openai")) {
           const [project] = await db
             .select({ embeddingsEnabled: projects.embeddingsEnabled })
@@ -525,25 +529,10 @@ export function createTools(
             .where(eq(projects.id, projectId));
           if (project?.embeddingsEnabled) {
             try {
-              const semantic = await searchProject(projectId, query, {
+              semantic = await searchProject(projectId, query, {
                 topK: 10,
                 directory: agentBucket,
               });
-              if (semantic.length === 0) {
-                return {
-                  status: "success",
-                  documents: [],
-                  message: "No documents found matching that query.",
-                };
-              }
-              return {
-                status: "success",
-                documents: semantic.map((d) => ({
-                  document_id: d.id,
-                  document_name: d.name,
-                  snippet: d.snippet,
-                })),
-              };
             } catch (err) {
               if (!(err instanceof NoOpenAIKeyError)) {
                 console.error(
@@ -566,20 +555,28 @@ export function createTools(
             ),
           );
 
-        if (results.length === 0) {
-          return {
-            status: "success",
-            documents: [],
-            message: "No documents found matching that query.",
-          };
-        }
-
+        const matches = new Map(
+          semantic.map((d) => [
+            d.id,
+            {
+              document_id: d.id,
+              document_name: d.name,
+              snippet: d.snippet,
+            },
+          ]),
+        );
+        const named = results.map((d) => {
+          const match = matches.get(d.id);
+          matches.delete(d.id);
+          return match ?? { document_id: d.id, document_name: d.name };
+        });
+        const found = [...named, ...matches.values()];
         return {
           status: "success",
-          documents: results.map((d) => ({
-            document_id: d.id,
-            document_name: d.name,
-          })),
+          documents: found,
+          ...(found.length
+            ? {}
+            : { message: "No documents found matching that query." }),
         };
       },
     }),
@@ -887,19 +884,21 @@ export function createTools(
         const editedBy = agentAuthor || "ai";
         const fullPath = safeDocumentFullPath(projectPath, doc.path);
 
-        await db
-          .update(documents)
-          .set({ content, lastEditedBy: editedBy, updatedAt: new Date() })
-          .where(eq(documents.id, document_id));
+        await db.transaction(async (tx) => {
+          await tx
+            .update(documents)
+            .set({ content, lastEditedBy: editedBy, updatedAt: new Date() })
+            .where(eq(documents.id, document_id));
 
-        const createdBy = doc.createdBy ?? "ai";
-        const frontMatter = buildFrontmatter(
-          doc.id,
-          doc.name,
-          createdBy,
-          editedBy,
-        );
-        fs.writeFileSync(fullPath, frontMatter + content);
+          const createdBy = doc.createdBy ?? "ai";
+          const frontMatter = buildFrontmatter(
+            doc.id,
+            doc.name,
+            createdBy,
+            editedBy,
+          );
+          fs.writeFileSync(fullPath, frontMatter + content);
+        });
 
         void embedDocument(doc.id).catch((err) => {
           console.error(`[embeddings] Failed to embed doc ${doc.id}:`, err);
@@ -971,28 +970,21 @@ export function createTools(
         const oldFullPath = safeDocumentFullPath(projectPath, doc.path);
         const newFullPath = safeDocumentFullPath(projectPath, newDocPath);
 
+        if (renameWouldOverwrite(oldFullPath, newFullPath)) {
+          return {
+            status: "error",
+            message: `A document named '${safeName}' already exists. Choose a different name.`,
+          };
+        }
+        renameDocumentFile(
+          { ...doc, name: safeName },
+          oldFullPath,
+          newFullPath,
+        );
         await db
           .update(documents)
           .set({ name: safeName, path: newDocPath, updatedAt: new Date() })
           .where(eq(documents.id, document_id));
-
-        if (fs.existsSync(oldFullPath)) {
-          fs.renameSync(oldFullPath, newFullPath);
-        }
-
-        // Rewrite frontmatter in new file with updated name
-        try {
-          let content = fs.readFileSync(newFullPath, "utf-8");
-          const createdBy = doc.createdBy ?? "user";
-          const lastEditedBy = doc.lastEditedBy ?? "user";
-          content = content.replace(
-            /^---\s*\n.*?\n---\s*\n/s,
-            buildFrontmatter(doc.id, safeName, createdBy, lastEditedBy),
-          );
-          fs.writeFileSync(newFullPath, content);
-        } catch {
-          /* file may not exist on disk */
-        }
 
         return {
           status: "success",
@@ -1037,7 +1029,7 @@ export function createTools(
             ),
           );
 
-        if (existing.length > 0) {
+        if (existing.length > 0 || fs.existsSync(fullPath)) {
           return {
             status: "error",
             message: `A document named '${safeName}' already exists. Use EditDocument to update it, or choose a different name.`,
@@ -1046,26 +1038,27 @@ export function createTools(
 
         fs.mkdirSync(fullDir, { recursive: true });
 
-        const [doc] = await db
-          .insert(documents)
-          .values({
-            projectId,
-            name: safeName,
-            path: docPath,
-            content,
-            directory,
-            createdBy,
-            lastEditedBy: createdBy,
-          })
-          .returning();
-
-        const frontMatter = buildFrontmatter(
-          doc.id,
-          safeName,
-          createdBy,
-          createdBy,
-        );
-        fs.writeFileSync(fullPath, frontMatter + content);
+        const doc = await db.transaction(async (tx) => {
+          const [created] = await tx
+            .insert(documents)
+            .values({
+              projectId,
+              name: safeName,
+              path: docPath,
+              content,
+              directory,
+              createdBy,
+              lastEditedBy: createdBy,
+            })
+            .returning();
+          fs.writeFileSync(
+            fullPath,
+            buildFrontmatter(created.id, safeName, createdBy, createdBy) +
+              content,
+            { flag: "wx" },
+          );
+          return created;
+        });
 
         void embedDocument(doc.id).catch((err) => {
           console.error(`[embeddings] Failed to embed doc ${doc.id}:`, err);

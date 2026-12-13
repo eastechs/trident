@@ -17,7 +17,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { documentDirectoryLabel } from "@/lib/model-reference";
-import { api_get, api_post, api_put, api_patch, api_delete } from "@/lib/api";
+import { api_get, api_post, api_patch, api_delete } from "@/lib/api";
 import {
   ArrowLeftIcon,
   FileTextIcon,
@@ -43,7 +43,7 @@ import type {
   ImageData,
   ProjectData,
 } from "@/types/api";
-import type { EditorHandle } from "@/components/editor";
+import { useDocumentSaves } from "@/hooks/use-document-saves";
 import { MilkdownEditorWrapper } from "@/components/editor";
 import { HelpSidebarButton } from "@/components/help-sidebar-button";
 import { ImagePreview } from "@/components/image-preview";
@@ -264,7 +264,7 @@ export default function Project() {
 
   useDocumentTitle(data?.project.name);
 
-  if (!data) return null;
+  if (!data || data.project.id !== id) return null;
 
   return (
     <ProjectView
@@ -383,16 +383,25 @@ function ProjectView({
   const [fileListRenameValue, setFileListRenameValue] = useState("");
   const fileListRenameInputRef = useRef<HTMLInputElement>(null);
   const fileListRenameStartTime = useRef<number>(0);
-  const [tabContent, setTabContent] = useState<Record<string, string>>({});
+  const {
+    tabContent,
+    setTabContent,
+    dirtyTabs,
+    saveStatus,
+    autosaveEnabled,
+    toggleAutosave,
+    editorRefs,
+    saveDocument,
+    handleContentChange,
+    markSaved,
+    closeEditor,
+    cancelTimer,
+    hasChanges,
+  } = useDocumentSaves(project.id);
   const tabContentRef = useRef(tabContent);
   tabContentRef.current = tabContent;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
-  const [dirtyTabs, setDirtyTabs] = useState<Record<string, boolean>>({});
-  const [autosaveEnabled, setAutosaveEnabled] = useState(true);
-  const [saveStatus, setSaveStatus] = useState<
-    Record<string, "idle" | "saving" | "saved">
-  >({});
   const [editorKeys, setEditorKeys] = useState<Record<string, number>>({});
   const [localDocuments, setLocalDocuments] =
     useState<DocumentData[]>(documents);
@@ -503,9 +512,6 @@ function ProjectView({
     rightPanelRef,
   ]);
 
-  const editorRefs = useRef<Record<string, EditorHandle | null>>({});
-  const autosaveTimerRef = useRef<Record<string, NodeJS.Timeout>>({});
-
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
   );
@@ -545,12 +551,6 @@ function ProjectView({
   }, [fileListRenamingId]);
 
   useEffect(() => {
-    api_get<{ enabled: boolean }>("/api/settings/autosave")
-      .then((data) => setAutosaveEnabled(data.enabled))
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
     if (!activeTabId || tabContentRef.current[activeTabId] !== undefined) {
       return;
     }
@@ -571,46 +571,16 @@ function ProjectView({
         }));
       })
       .catch(console.error);
-  }, [activeTabId, project.id]);
-
-  const saveDocument = useCallback(
-    (tabId: string) => {
-      const editorRef = editorRefs.current[tabId];
-
-      if (!editorRef) {
-        return;
-      }
-
-      const content = editorRef.getMarkdown();
-      setSaveStatus((prev) => ({ ...prev, [tabId]: "saving" }));
-
-      api_put(`/api/projects/${project.id}/documents/${tabId}/content`, {
-        content,
-      })
-        .then(() => {
-          setDirtyTabs((prev) => ({ ...prev, [tabId]: false }));
-          setTabContent((prev) => ({ ...prev, [tabId]: content }));
-          setSaveStatus((prev) => ({ ...prev, [tabId]: "saved" }));
-          setTimeout(() => {
-            setSaveStatus((prev) => ({ ...prev, [tabId]: "idle" }));
-          }, 2000);
-        })
-        .catch((error) => {
-          console.error("Failed to save:", error);
-          setSaveStatus((prev) => ({ ...prev, [tabId]: "idle" }));
-        });
-    },
-    [project.id],
-  );
+  }, [activeTabId, project.id, setTabContent]);
 
   const revertDocument = useCallback(
     (tabId: string) => {
+      cancelTimer(tabId);
       api_get<{ content: string | null }>(
         `/api/projects/${project.id}/documents/${tabId}`,
       )
         .then((data) => {
-          setTabContent((prev) => ({ ...prev, [tabId]: data.content ?? "" }));
-          setDirtyTabs((prev) => ({ ...prev, [tabId]: false }));
+          markSaved(tabId, data.content ?? "");
           setEditorKeys((prev) => ({
             ...prev,
             [tabId]: (prev[tabId] ?? 0) + 1,
@@ -618,37 +588,7 @@ function ProjectView({
         })
         .catch(console.error);
     },
-    [project.id],
-  );
-
-  const handleContentChange = useCallback(
-    (tabId: string, markdown: string) => {
-      const savedContent = tabContent[tabId] ?? "";
-      const isDirty = markdown !== savedContent;
-
-      setDirtyTabs((prev) => {
-        if (prev[tabId] === isDirty) {
-          return prev;
-        }
-
-        return { ...prev, [tabId]: isDirty };
-      });
-
-      if (isDirty && autosaveEnabled) {
-        if (autosaveTimerRef.current[tabId]) {
-          clearTimeout(autosaveTimerRef.current[tabId]);
-        }
-
-        autosaveTimerRef.current[tabId] = setTimeout(() => {
-          saveDocument(tabId);
-        }, 2000);
-      } else if (!isDirty && autosaveTimerRef.current[tabId]) {
-        // Content reverted — cancel pending autosave
-        clearTimeout(autosaveTimerRef.current[tabId]);
-        delete autosaveTimerRef.current[tabId];
-      }
-    },
-    [autosaveEnabled, saveDocument, tabContent],
+    [project.id, markSaved, cancelTimer],
   );
 
   useEffect(() => {
@@ -668,19 +608,6 @@ function ProjectView({
 
     return () => window.removeEventListener("keydown", handler);
   }, [activeTabId, saveDocument]);
-
-  const toggleAutosave = useCallback((enabled: boolean) => {
-    setAutosaveEnabled(enabled);
-    api_put("/api/settings/autosave", { enabled }).catch(console.error);
-  }, []);
-
-  useEffect(() => {
-    const timers = autosaveTimerRef.current;
-
-    return () => {
-      Object.values(timers).forEach(clearTimeout);
-    };
-  }, []);
 
   const addTab = useCallback(() => {
     if (isCreating) {
@@ -765,37 +692,7 @@ function ProjectView({
   const closeTab = useCallback(
     async (tabId: string, e: React.MouseEvent) => {
       e.stopPropagation();
-
-      // Cancel any pending autosave so it can't fire post-unmount as a no-op.
-      if (autosaveTimerRef.current[tabId]) {
-        clearTimeout(autosaveTimerRef.current[tabId]);
-        delete autosaveTimerRef.current[tabId];
-      }
-
-      // Flush unsaved edits before the editor unmounts: once the tab leaves
-      // the tabs.map() the editor instance is gone and getMarkdown() returns
-      // null, silently dropping the user's changes. Compare live editor
-      // content to last-saved (tabContent) directly rather than checking
-      // dirtyTabs — the dirty flag is set by the editor's 1s onChange poll,
-      // so closing within 1s of a keystroke would leave dirty=false and skip
-      // the save.
-      const editorRef = editorRefs.current[tabId];
-      if (editorRef) {
-        const liveContent = editorRef.getMarkdown();
-        const savedContent = tabContent[tabId] ?? "";
-        if (liveContent !== savedContent) {
-          try {
-            await api_put(
-              `/api/projects/${project.id}/documents/${tabId}/content`,
-              { content: liveContent },
-            );
-          } catch (error) {
-            console.error("Failed to flush unsaved changes on close:", error);
-          }
-        }
-      }
-
-      delete editorRefs.current[tabId];
+      if (!(await closeEditor(tabId))) return;
 
       setTabs((prev) => {
         const next = prev.filter((t) => t.id !== tabId);
@@ -813,24 +710,6 @@ function ProjectView({
         return next;
       });
 
-      setTabContent((prev) => {
-        const next = { ...prev };
-        delete next[tabId];
-
-        return next;
-      });
-      setDirtyTabs((prev) => {
-        const next = { ...prev };
-        delete next[tabId];
-
-        return next;
-      });
-      setSaveStatus((prev) => {
-        const next = { ...prev };
-        delete next[tabId];
-
-        return next;
-      });
       setEditorKeys((prev) => {
         const next = { ...prev };
         delete next[tabId];
@@ -838,7 +717,7 @@ function ProjectView({
         return next;
       });
     },
-    [activeTabId, project.id, tabContent],
+    [activeTabId, closeEditor],
   );
 
   const handleRename = useCallback(
@@ -851,6 +730,24 @@ function ProjectView({
       }
     },
     [tabs],
+  );
+
+  const applyRename = useCallback(
+    (id: string, name: string, isImage = false) => {
+      setTabs((prev) =>
+        prev.map((tab) => (tab.id === id ? { ...tab, title: name } : tab)),
+      );
+      if (isImage) {
+        setLocalImages((prev) =>
+          prev.map((image) => (image.id === id ? { ...image, name } : image)),
+        );
+      } else {
+        setLocalDocuments((prev) =>
+          prev.map((doc) => (doc.id === id ? { ...doc, name } : doc)),
+        );
+      }
+    },
+    [],
   );
 
   const submitRename = useCallback(
@@ -870,29 +767,13 @@ function ProjectView({
       api_patch<{ id: string; name: string }>(endpoint, {
         name: renameValue.trim(),
       })
-        .then((data) => {
-          setTabs((prev) =>
-            prev.map((t) => (t.id === tabId ? { ...t, title: data.name } : t)),
-          );
-
-          if (tab?.type === "image") {
-            setLocalImages((prev) =>
-              prev.map((img) =>
-                img.id === tabId ? { ...img, name: data.name } : img,
-              ),
-            );
-          } else {
-            setLocalDocuments((prev) =>
-              prev.map((d) => (d.id === tabId ? { ...d, name: data.name } : d)),
-            );
-          }
-        })
+        .then((data) => applyRename(tabId, data.name, tab?.type === "image"))
         .catch((error) => {
           console.error("Failed to rename:", error);
         })
         .finally(() => setRenamingTabId(null));
     },
-    [renameValue, project.id, tabs],
+    [renameValue, project.id, tabs, applyRename],
   );
 
   const handleFileListRename = useCallback((docId: string, docName: string) => {
@@ -916,31 +797,13 @@ function ProjectView({
       api_patch<{ id: string; name: string }>(endpoint, {
         name: fileListRenameValue.trim(),
       })
-        .then((data) => {
-          setTabs((prev) =>
-            prev.map((t) => (t.id === itemId ? { ...t, title: data.name } : t)),
-          );
-
-          if (isImage) {
-            setLocalImages((prev) =>
-              prev.map((img) =>
-                img.id === itemId ? { ...img, name: data.name } : img,
-              ),
-            );
-          } else {
-            setLocalDocuments((prev) =>
-              prev.map((d) =>
-                d.id === itemId ? { ...d, name: data.name } : d,
-              ),
-            );
-          }
-        })
+        .then((data) => applyRename(itemId, data.name, isImage))
         .catch((error) => {
           console.error("Failed to rename:", error);
         })
         .finally(() => setFileListRenamingId(null));
     },
-    [fileListRenameValue, project.id, localImages],
+    [fileListRenameValue, project.id, localImages, applyRename],
   );
 
   const deleteTab = useCallback((tabId: string) => {
@@ -992,11 +855,15 @@ function ProjectView({
         `/api/projects/${project.id}/documents/${documentId}`,
       )
         .then((data) => {
-          setTabContent((prev) => ({
-            ...prev,
-            [documentId]: data.content ?? "",
-          }));
-          setDirtyTabs((prev) => ({ ...prev, [documentId]: false }));
+          cancelTimer(documentId);
+          if (
+            hasChanges(documentId) &&
+            !window.confirm(
+              "An AI edited this document while you were writing. Load its saved version and discard your unsaved edits? Cancel to keep your draft open.",
+            )
+          )
+            return;
+          markSaved(documentId, data.content ?? "");
           setEditorKeys((prev) => ({
             ...prev,
             [documentId]: (prev[documentId] ?? 0) + 1,
@@ -1011,19 +878,15 @@ function ProjectView({
         })
         .catch(console.error);
     },
-    [project.id],
+    [project.id, markSaved, cancelTimer, hasChanges],
   );
 
   const handleDocumentEdited = useCallback(
-    (documentId: string) => {
-      if (autosaveTimerRef.current[documentId]) {
-        clearTimeout(autosaveTimerRef.current[documentId]);
-        delete autosaveTimerRef.current[documentId];
-      }
-
-      fetchDocumentContent(documentId);
+    (id: string) => {
+      cancelTimer(id);
+      fetchDocumentContent(id);
     },
-    [fetchDocumentContent],
+    [cancelTimer, fetchDocumentContent],
   );
 
   const handleDocumentCreated = useCallback(
@@ -1303,12 +1166,14 @@ function ProjectView({
                   images={localImages}
                   defaultModel={project.default_agent ?? undefined}
                   initialPrompt={initialPromptRef.current}
+                  onRequestHandled={setLeftRequestedId}
                   requestedActiveId={leftRequestedId}
                   onConversationCreated={handleConversationCreated}
                   onConversationUpdated={handleConversationUpdated}
                   onConversationDeleted={handleConversationDeleted}
                   onConversationsRefreshed={handleConversationsRefreshed}
                   onActiveIdChanged={handleActiveIdChanged}
+                  onDocumentRenamed={applyRename}
                   onDocumentEdited={handleDocumentEdited}
                   onDocumentCreated={handleDocumentCreated}
                   onImageCreated={handleImageCreated}
@@ -1658,6 +1523,9 @@ function ProjectView({
                   ) : (
                     tabs.map((tab) => (
                       <div
+                        data-active-editor={
+                          tab.id === activeTabId ? true : undefined
+                        }
                         key={tab.id}
                         className={
                           tab.id === activeTabId
@@ -1677,6 +1545,9 @@ function ProjectView({
                               <ImagePreview
                                 image={img}
                                 projectId={project.id}
+                                onConversationCreated={
+                                  handleConversationCreated
+                                }
                                 defaultDetailsOpen={false}
                               />
                             ) : null;
@@ -1691,12 +1562,7 @@ function ProjectView({
                             onChange={(markdown) =>
                               handleContentChange(tab.id, markdown)
                             }
-                            onReady={(markdown) => {
-                              setTabContent((prev) => ({
-                                ...prev,
-                                [tab.id]: markdown,
-                              }));
-                            }}
+                            onReady={(markdown) => markSaved(tab.id, markdown)}
                           />
                         ) : (
                           <div className="flex flex-1 items-center justify-center text-neutral-400">
@@ -1810,12 +1676,14 @@ function ProjectView({
                   images={localImages}
                   defaultModel={project.default_agent ?? undefined}
                   initialPrompt={initialPromptRef.current}
+                  onRequestHandled={setRightRequestedId}
                   requestedActiveId={rightRequestedId}
                   onConversationCreated={handleConversationCreated}
                   onConversationUpdated={handleConversationUpdated}
                   onConversationDeleted={handleConversationDeleted}
                   onConversationsRefreshed={handleConversationsRefreshed}
                   onActiveIdChanged={handleActiveIdChanged}
+                  onDocumentRenamed={applyRename}
                   onDocumentEdited={handleDocumentEdited}
                   onDocumentCreated={handleDocumentCreated}
                   onImageCreated={handleImageCreated}

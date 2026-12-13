@@ -279,6 +279,7 @@ export default function Settings() {
       await api_put(`/api/settings/agent-instructions/${selectedAgent}`, {
         instructions: content,
       });
+      setAgentInstructions(content);
       lastSavedInstructions.current = content;
       setAgentIsCustom(true);
       setAgentDirty(false);

@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import {
+  readFileSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  symlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { PGlite } from "@electric-sql/pglite";
+import { vector } from "@electric-sql/pglite/vector";
+import { drizzle } from "drizzle-orm/pglite";
+import { runMigrations } from "./db/migrations.js";
+import * as schema from "./db/schema.js";
+import { responseAbortSignal } from "./response-abort.js";
+import type { Response } from "express";
 import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
@@ -293,12 +307,17 @@ test("secondary windows use the built preload and keep external navigation out o
     );
     assert.equal(win.options.webPreferences.contextIsolation, true);
     assert.equal(win.options.webPreferences.nodeIntegration, false);
+    assert.equal(new URL(win.url).origin, "http://127.0.0.1:19274");
     assert.equal(
-      win.open({ url: "http://localhost:19274/legal/LICENSE.txt" }).action,
+      win.open({ url: "http://127.0.0.1:19274/legal/LICENSE.txt" }).action,
       "allow",
     );
     assert.equal(win.open({ url: "javascript:alert(1)" }).action, "deny");
   }
+  assert.equal(
+    created[0].open({ url: "http://localhost:5173/" }).action,
+    "deny",
+  );
   let prevented = false;
   created[0].webContents.emit(
     "will-navigate",
@@ -310,7 +329,7 @@ test("secondary windows use the built preload and keep external navigation out o
     "https://example.com",
   );
   assert.equal(prevented, true);
-  assert.deepEqual(external, ["https://example.com"]);
+  assert.deepEqual(external, ["http://localhost:5173/", "https://example.com"]);
 });
 
 test("native icons resolve in development and in the packaged resources", () => {
@@ -508,4 +527,321 @@ test("release uploads share a precreated draft and refuse published versions", a
     }),
     /GitHub unavailable/,
   );
+});
+
+test("provider cancellation follows premature response closure only", () => {
+  for (const writableEnded of [true, false]) {
+    const response = Object.assign(new EventEmitter(), { writableEnded });
+    const signal = responseAbortSignal(response as Response);
+    assert.equal(signal.aborted, false);
+    response.emit("close");
+    assert.equal(signal.aborted, !writableEnded);
+  }
+});
+
+test("workspace routes preserve project settings, document contents and image files", async (t) => {
+  const home = mkdtempSync(path.join(tmpdir(), "trident-contract-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const client = new PGlite({ extensions: { vector } });
+  t.after(async () => {
+    await client.close();
+  });
+  await runMigrations(client);
+  const db = drizzle(client, { schema });
+  const mocks = {
+    os: { homedir: () => home },
+    electron: {},
+    "../database.js": { getDb: () => db },
+    "../db/schema.js": schema,
+    "../settings.js": { getSetting: () => false, getApiKey: () => "fixture" },
+    "../ai/providers.js": {},
+    "../ai/embeddings.js": {
+      embedDocument: async () => {},
+      embedImage: async () => {},
+    },
+    "@ai-sdk/openai": { createOpenAI: () => ({ image: () => ({}) }) },
+    ai: {
+      experimental_generateImage: async ({ prompt }: { prompt: string }) => ({
+        image: { mediaType: "image/png", uint8Array: Buffer.from(prompt) },
+      }),
+    },
+  };
+  const routes = (name: string) =>
+    load(`routes/${name}.ts`, mocks, { AbortController }).default;
+  const projects = routes("projects");
+  const documents = routes("documents");
+  const images = routes("images");
+  const params: { projectId?: string } = {};
+  const request = (
+    router: any,
+    method: string,
+    url: string,
+    body?: unknown,
+    expected = 200,
+  ) =>
+    new Promise<any>((resolve, reject) => {
+      const response = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        status(code: number) {
+          this.statusCode = code;
+          return this;
+        },
+        json(data: unknown) {
+          if (this.statusCode !== expected)
+            reject(
+              new Error(
+                `${method} ${url} returned ${this.statusCode}: ${JSON.stringify(data)}`,
+              ),
+            );
+          else resolve(data);
+        },
+      });
+      router.handle(
+        { method, url, body, params: { ...params } },
+        response,
+        (error?: Error) => reject(error ?? new Error("Unhandled route")),
+      );
+    });
+  const project = await request(projects, "POST", "/", {
+    name: "Original",
+    default_agent: "gpt-5",
+    embeddings_enabled: false,
+  });
+  const projectId = project.id;
+  params.projectId = projectId;
+  const doc = await request(documents, "POST", "/");
+  const content = "\nExternal heading\n\n---\nBody";
+  await request(documents, "PUT", `/${doc.id}/content`, { content });
+  const dir = path.join(home, project.path, "documents/user");
+  writeFileSync(path.join(dir, "Taken.md"), "outside edit");
+  await request(documents, "PATCH", `/${doc.id}`, { name: "Taken" }, 409);
+  assert.equal(
+    readFileSync(path.join(dir, "Taken.md"), "utf8"),
+    "outside edit",
+  );
+  const name = "Plan #1 $&";
+  await request(documents, "PATCH", `/${doc.id}`, { name });
+  const original = readFileSync(path.join(dir, name + ".md"), "utf8");
+  assert.ok(original.includes(`name: "${name}"`));
+  assert.ok(original.endsWith(content));
+  const [conversation] = await db
+    .insert(schema.conversations)
+    .values({ projectId, effort: "high" })
+    .returning();
+  await db.insert(schema.messages).values({
+    id: "test-user",
+    conversationId: conversation.id,
+    role: "user",
+    parts: [],
+    orderIndex: 0,
+  });
+  const detail = await request(projects, "GET", "/" + projectId);
+  assert.equal(detail.conversations[0].effort, "high");
+  assert.equal(detail.conversations[0].message_count, 1);
+  const generate = (prompt: string, model = "gpt-image-2", expected = 200) =>
+    request(
+      images,
+      "POST",
+      "/generate",
+      {
+        prompt,
+        name: "Sample",
+        model,
+        size: "1:1",
+        quality: "high",
+      },
+      expected,
+    );
+  for (const retired of ["gpt-image-1-mini", "gpt-image-1", "gpt-image-1.5"]) {
+    const result = await generate("retired", retired, 422);
+    assert.match(result.error, /retired/);
+  }
+  const [first, second] = await Promise.all([
+    generate("first"),
+    generate("second"),
+  ]);
+  assert.notEqual(first.image_name, second.image_name);
+  for (const item of [first, second]) {
+    assert.equal(
+      readFileSync(
+        path.join(home, project.path, "images", item.image_name + ".png"),
+        "utf8",
+      ),
+      item.prompt,
+    );
+  }
+  const copy = await request(projects, "POST", `/${projectId}/duplicate`);
+  assert.equal(copy.embeddings_enabled, false);
+  assert.equal(copy.default_agent, "gpt-5");
+  const copied = await request(projects, "GET", "/" + copy.id);
+  const mirrored = readFileSync(
+    path.join(home, copy.path, "documents/user", name + ".md"),
+    "utf8",
+  );
+  assert.ok(mirrored.includes(copied.documents[0].id));
+  assert.ok(!mirrored.includes(doc.id));
+  assert.ok(mirrored.endsWith(content));
+  const listing = await request(projects, "GET", "/");
+  assert.equal(listing.projects.length, 2);
+  for (const row of listing.projects) {
+    assert.equal(row.document_count, 1);
+    assert.equal(row.image_count, 2);
+  }
+  const sharedPath = project.path + "/images/" + first.image_name + ".png";
+  const legacyImage = {
+    projectId,
+    name: first.image_name,
+    path: sharedPath,
+    createdBy: "fixture",
+  };
+  const [removed, renamed] = await db
+    .insert(schema.images)
+    .values([legacyImage, legacyImage])
+    .returning();
+  await request(images, "DELETE", "/" + removed.id);
+  assert.equal(readFileSync(path.join(home, sharedPath), "utf8"), "first");
+  await request(images, "PATCH", "/" + renamed.id, { name: "Separate" });
+  assert.equal(readFileSync(path.join(home, sharedPath), "utf8"), "first");
+  assert.equal(
+    readFileSync(path.join(home, project.path, "images/Separate.png"), "utf8"),
+    "first",
+  );
+  const { safePathInside } = load("safe-paths.ts", mocks);
+  symlinkSync(path.join(home, "absent"), path.join(dir, "missing.md"));
+  assert.throws(
+    () =>
+      safePathInside(project.path, project.path + "/documents/user/missing.md"),
+    /link/,
+  );
+});
+
+test("chat validates history ownership and restores only server-recorded attachments", async () => {
+  const marker =
+    '<attached_image id="12345678-1234-4123-8123-123456789012" name="Note">[image attached]</attached_image>';
+  const document = `<attached_document id="doc" name="Draft">\n${marker}\n</attached_document>`;
+  const user = {
+    id: "user",
+    role: "user",
+    parts: [{ type: "text", text: "Use my draft" }],
+  };
+  const stored = {
+    ...user,
+    conversationId: "conversation",
+    parts: [{ type: "text", text: document }, ...user.parts],
+  };
+  let imageLookups = 0;
+  const db = {
+    select: () => ({
+      from: (table: unknown) => ({
+        where: async () => {
+          if (table === schema.projects)
+            return [{ id: "project", path: "Trident/Projects/Example" }];
+          if (table === schema.conversations)
+            return [{ id: "conversation", effort: "medium" }];
+          if (table === schema.messages) return [stored];
+          if (table === schema.images) imageLookups++;
+          return [];
+        },
+      }),
+    }),
+  };
+  const router = load(
+    "routes/chat.ts",
+    {
+      "../database.js": { getDb: () => db },
+      "../db/schema.js": schema,
+      "../ai/model-registry.js": { recordModelAccessError: () => {} },
+      "../ai/model-catalog.js": {
+        resolveModelMetadata: () => ({ supportsImages: true }),
+      },
+      "../ai/providers.js": {
+        isEffortLevel: () => true,
+        resolveModelReference: () => ({ providerId: "gemini" }),
+        resolveModel: () => ({}),
+        supportsAnthropicCacheControl: () => false,
+        getProviderOptions: () => ({}),
+      },
+      "../ai/tools/index.js": { createTools: () => ({}) },
+      "../ai/instructions.js": { loadInstructions: () => "" },
+      "../settings.js": {},
+      "../native/notifications.js": {},
+      ai: {
+        convertToModelMessages: async (history: unknown) => history,
+        stepCountIs: () => true,
+        streamText: ({ messages }: any) => ({
+          pipeUIMessageStreamToResponse: (response: any, options: any) => {
+            options.messageMetadata({
+              part: { type: "finish-step", usage: { totalTokens: 12 } },
+            });
+            const metadata = options.messageMetadata({
+              part: {
+                type: "finish",
+                totalUsage: { inputTokens: 50, outputTokens: 10 },
+              },
+            });
+            response.json({
+              messages,
+              metadata,
+              history: options.originalMessages,
+            });
+          },
+        }),
+      },
+    },
+    { AbortController },
+  ).default;
+  const chat = (history: unknown[]) =>
+    new Promise<any>((resolve, reject) => {
+      const response = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        status(code: number) {
+          this.statusCode = code;
+          return this;
+        },
+        json(data: unknown) {
+          resolve({ code: this.statusCode, data });
+        },
+      });
+      router.handle(
+        {
+          method: "POST",
+          url: "/",
+          params: { projectId: "project" },
+          body: {
+            model_id: "gemini",
+            conversation_id: "conversation",
+            messages: structuredClone(history),
+          },
+        },
+        response,
+        reject,
+      );
+    });
+  const continuation = await chat([user]);
+  assert.equal(continuation.code, 200);
+  assert.equal(continuation.data.messages[1].parts[0].text, document);
+  assert.equal(continuation.data.metadata.contextTokens, 12);
+  assert.equal(continuation.data.metadata.usage.prompt_tokens, 50);
+  const next = { ...user, id: "next", parts: [{ type: "text", text: marker }] };
+  const assistant = {
+    role: "assistant",
+    id: "reply",
+    parts: [{ type: "text", text: "Done" }],
+  };
+  const followup = await chat([user, assistant, next]);
+  assert.match(followup.data.messages[1].parts[0].text, /content omitted/);
+  for (const stub of [
+    [],
+    [{ ...assistant, parts: [{ type: "step-start" }] }],
+  ]) {
+    const afterFailure = await chat([user, ...stub, next]);
+    assert.equal(afterFailure.data.messages.length, 2); // system + latest prompt
+    assert.equal(afterFailure.data.messages[1].id, next.id);
+    assert.equal(afterFailure.data.history[0].parts[0].text, document);
+  }
+  assert.equal(imageLookups, 0);
+  assert.equal((await chat([user, user])).code, 422);
+  assert.equal((await chat([{ ...user, role: "assistant" }])).code, 409);
+  stored.conversationId = "another";
+  assert.equal((await chat([user])).code, 409);
 });

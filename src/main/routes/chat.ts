@@ -1,4 +1,6 @@
 import { resolveModelMetadata } from "../ai/model-catalog.js";
+import { replayOpenAIMessage, supersededMessageIds } from "../ai/replay.js";
+import { recordModelAccessError } from "../ai/model-registry.js";
 import fs from "fs";
 import { Router, type Request } from "express";
 import {
@@ -21,6 +23,7 @@ import {
   projects,
 } from "../db/schema.js";
 import {
+  anthropicWebSearch,
   resolveModel,
   resolveModelReference,
   getProviderOptions,
@@ -34,6 +37,7 @@ import { loadInstructions } from "../ai/instructions.js";
 import { createTools } from "../ai/tools/index.js";
 import { showNotification } from "../native/notifications.js";
 import { getApiKey } from "../settings.js";
+import { responseAbortSignal } from "../response-abort.js";
 import { safePathInside } from "../safe-paths.js";
 import { type ResolvedModelReference } from "../ai/provider-config.js";
 
@@ -54,17 +58,25 @@ function formatErrorMessage(error: unknown): string {
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function attachedImageIds(message: UIMessage): string[] {
-  const ids = new Set<string>();
-  for (const part of message.parts) {
-    if (part.type !== "text") continue;
-    for (const match of part.text.matchAll(
-      /<attached_image\b[^>]*\bid="([^"]+)"[^>]*>/g,
-    )) {
-      if (UUID_RE.test(match[1])) ids.add(match[1]);
-    }
-  }
-  return [...ids];
+// Older versions stored image markers as separate text parts after the
+// prompt. Never interpret arbitrary typed text or attached document contents.
+function storedImageIds(
+  message: Pick<typeof messages.$inferSelect, "metadata" | "parts">,
+): string[] {
+  const ids = (message.metadata as { imageIds?: unknown } | null)?.imageIds;
+  if (Array.isArray(ids))
+    return ids.filter(
+      (id): id is string => typeof id === "string" && UUID_RE.test(id),
+    );
+  const parts = message.parts as UIMessage["parts"];
+  return parts.slice(1).flatMap((part) => {
+    if (part.type !== "text") return [];
+    const match =
+      /^<attached_image id="([^"]+)" name="[^"]*">\[image attached\]<\/attached_image>$/.exec(
+        part.text,
+      );
+    return match && UUID_RE.test(match[1]) ? [match[1]] : [];
+  });
 }
 
 function escapedAttribute(value: string): string {
@@ -95,6 +107,8 @@ router.post("/", async (req: ProjectRequest, res) => {
       .json({ error: "model_id and conversation_id are required" });
     return;
   }
+
+  const abortSignal = responseAbortSignal(res);
 
   // Load project + conversation (we need conversation.effort).
   const [project] = await db
@@ -162,6 +176,48 @@ router.post("/", async (req: ProjectRequest, res) => {
     return;
   }
 
+  const roles = new Map(history.map((msg) => [msg?.id, msg?.role]));
+  if (
+    roles.size !== history.length ||
+    history.some(
+      (msg) =>
+        !msg?.id || typeof msg.id !== "string" || !Array.isArray(msg.parts),
+    )
+  ) {
+    res.status(422).json({ error: "Invalid or duplicate message IDs." });
+    return;
+  }
+  const saved = await db
+    .select({
+      id: messages.id,
+      conversationId: messages.conversationId,
+      role: messages.role,
+      metadata: messages.metadata,
+      parts: messages.parts,
+    })
+    .from(messages)
+    .where(inArray(messages.id, [...roles.keys()]));
+  if (
+    saved.some(
+      (msg) =>
+        msg.conversationId !== conversation.id ||
+        msg.role !== roles.get(msg.id),
+    )
+  ) {
+    res
+      .status(409)
+      .json({ error: "Message history does not match this conversation." });
+    return;
+  }
+  const stored = new Map(saved.map((msg) => [msg.id, msg]));
+  // The live renderer only knows the typed prompt. Restore the complete
+  // server-side user turn before redacting earlier attachments for the model.
+  for (const msg of history) {
+    const original = stored.get(msg.id);
+    if (original && msg.role === "user")
+      msg.parts = original.parts as UIMessage["parts"];
+  }
+
   // Attached documents are prepended to the last user message as text parts
   // wrapped in <attached_document> delimiters. This persists naturally in
   // message history (so future turns still see what the user attached) and
@@ -190,7 +246,7 @@ router.post("/", async (req: ProjectRequest, res) => {
           break;
         }
       }
-      if (lastUserIndex >= 0) {
+      if (lastUserIndex >= 0 && !stored.has(history[lastUserIndex].id)) {
         const lastUser = history[lastUserIndex];
         const docParts = attachedDocs.map((d) => {
           // Escape XML-special characters in attributes so a doc titled
@@ -242,35 +298,13 @@ router.post("/", async (req: ProjectRequest, res) => {
   }
 
   let lastUserIndex = -1;
+  const skipped = supersededMessageIds(history);
   const imageIdsByMessage = new Map<number, string[]>();
-  const persistedUserMessages = await db
-    .select({ id: messages.id, parts: messages.parts })
-    .from(messages)
-    .where(
-      and(
-        eq(messages.conversationId, conversation_id),
-        eq(messages.role, "user"),
-      ),
-    );
-  const persistedImageIdsByMessageId = new Map(
-    persistedUserMessages.map((message) => [
-      message.id,
-      attachedImageIds({
-        id: message.id,
-        role: "user",
-        parts: message.parts as UIMessage["parts"],
-      }),
-    ]),
-  );
   for (let i = 0; i < history.length; i++) {
-    if (history[i].role !== "user") continue;
+    if (history[i].role !== "user" || skipped.has(history[i].id)) continue;
     lastUserIndex = i;
-    const ids = [
-      ...new Set([
-        ...attachedImageIds(history[i]),
-        ...(persistedImageIdsByMessageId.get(history[i].id) ?? []),
-      ]),
-    ];
+    const original = stored.get(history[i].id);
+    const ids = original ? storedImageIds(original) : [];
     if (ids.length > 0) imageIdsByMessage.set(i, ids);
   }
 
@@ -383,12 +417,8 @@ router.post("/", async (req: ProjectRequest, res) => {
 
   let WebSearch: ToolSet[string] | undefined = undefined;
   if (provider === "anthropic") {
-    const anthropicKey = getApiKey("anthropic");
-    if (anthropicKey) {
-      const { createAnthropic } = await import("@ai-sdk/anthropic");
-      WebSearch = createAnthropic({
-        apiKey: anthropicKey,
-      }).tools.webSearch_20260209({ maxUses: 5 });
+    if (getApiKey("anthropic")) {
+      WebSearch = anthropicWebSearch(resolvedModelReference.capabilityModelId);
     }
   } else if (provider === "openai") {
     const openaiKey = getApiKey("openai");
@@ -441,16 +471,6 @@ router.post("/", async (req: ProjectRequest, res) => {
     };
   })();
 
-  // Tie the LLM call's lifetime to the HTTP connection: when the client
-  // aborts the fetch (e.g. user clicks the stop button, which calls
-  // useChat's stop()), the socket closes and we abort streamText. Without
-  // this the provider keeps generating tokens we'd just discard, racking
-  // up cost.
-  const abortController = new AbortController();
-  req.on("close", () => {
-    if (!res.writableEnded) abortController.abort();
-  });
-
   try {
     // Redact <attached_document> content from prior turns before sending to
     // the model — only the most recent user message keeps the full content.
@@ -458,16 +478,10 @@ router.post("/", async (req: ProjectRequest, res) => {
     // originalMessages below), so reloads and the Edit tool's id targeting
     // both still work. The agent can call ReadDocument(id) if it actually
     // needs an older turn's content.
-    const lastUserIdx = (() => {
-      for (let i = history.length - 1; i >= 0; i--) {
-        if (history[i].role === "user") return i;
-      }
-      return -1;
-    })();
     const ATTACHED_DOC_TAG_RE =
       /<attached_document\b([^>]*)>[\s\S]*?<\/attached_document>/g;
     const redactedHistory = history.map((msg, i) => {
-      if (i === lastUserIdx) return msg;
+      if (i === lastUserIndex) return msg;
       return {
         ...msg,
         parts: msg.parts.map((part) => {
@@ -492,9 +506,14 @@ router.post("/", async (req: ProjectRequest, res) => {
       };
     }
 
-    const convertedMessages = await convertToModelMessages(redactedHistory, {
-      tools,
-    });
+    const responses =
+      resolvedModelReference.providerId === "openai" ||
+      resolvedModelReference.providerId === "azure";
+    const modelHistory = redactedHistory.filter((msg) => !skipped.has(msg.id));
+    const convertedMessages = await convertToModelMessages(
+      responses ? modelHistory.map(replayOpenAIMessage) : modelHistory,
+      { tools, ignoreIncompleteToolCalls: responses },
+    );
 
     // Pass the system prompt as a message rather than the top-level `system`
     // string so we can attach providerOptions to it. For Anthropic this marks
@@ -524,23 +543,27 @@ router.post("/", async (req: ProjectRequest, res) => {
         projectId,
         effort,
       }),
-      abortSignal: abortController.signal,
+      abortSignal,
     });
 
     // Per-request accumulator for Anthropic's per-step cache_creation count
     // (see messageMetadata below).
     let anthropicCacheWrites = 0;
+    let contextTokens: number | undefined;
 
     // Pipe the UI message stream directly to the Express response.
     // This hands lifecycle to the AI SDK so onFinish reliably runs before
     // the response closes, avoiding a race where the last assistant message
     // wouldn't get persisted.
+    let streamFailed = false;
     result.pipeUIMessageStreamToResponse(res, {
       sendReasoning: true,
       originalMessages: history,
       generateMessageId: generateId,
       onError: (error) => {
+        streamFailed = true;
         const message = formatErrorMessage(error);
+        recordModelAccessError(effectiveModelId, message);
         console.error(`Chat stream error for ${effectiveModelId}:`, error);
         return message;
       },
@@ -554,6 +577,9 @@ router.post("/", async (req: ProjectRequest, res) => {
       // cache-write counts for Claude conversations too.
       messageMetadata: ({ part }) => {
         if (part.type === "finish-step") {
+          contextTokens =
+            part.usage.totalTokens ??
+            (part.usage.inputTokens ?? 0) + (part.usage.outputTokens ?? 0);
           const anthropicMeta = part.providerMetadata?.anthropic as
             | { cacheCreationInputTokens?: number }
             | undefined;
@@ -565,6 +591,7 @@ router.post("/", async (req: ProjectRequest, res) => {
           const u = part.totalUsage;
           return {
             model: effectiveModelId,
+            contextTokens,
             usage: {
               prompt_tokens: u.inputTokens,
               completion_tokens: u.outputTokens,
@@ -592,50 +619,49 @@ router.post("/", async (req: ProjectRequest, res) => {
           let nextIndex = (maxOrder?.max ?? -1) + 1;
 
           for (const msg of allMessages) {
-            const existing = await db
-              .select({ id: messages.id })
-              .from(messages)
-              .where(eq(messages.id, msg.id));
-
-            if (existing.length === 0) {
+            if (!stored.has(msg.id)) {
               await db.insert(messages).values({
                 id: msg.id,
                 conversationId: conversation_id,
                 role: msg.role,
                 parts: msg.parts as unknown as Record<string, unknown>,
-                // Assistant messages have usage attached via messageMetadata.
-                // User messages don't, so fall back to recording the model.
-                metadata: (msg.metadata as
-                  | Record<string, unknown>
-                  | undefined) ?? { model: effectiveModelId },
+                metadata:
+                  msg.role === "user"
+                    ? {
+                        model: effectiveModelId,
+                        imageIds:
+                          history[lastUserIndex]?.id === msg.id
+                            ? (imageIdsByMessage.get(lastUserIndex) ?? [])
+                            : [],
+                      }
+                    : (msg.metadata ?? { model: effectiveModelId }),
                 orderIndex: nextIndex++,
               });
-            } else if (msg.id === responseMessage.id) {
-              // The response message may extend an existing assistant message
-              // (isContinuation). Update parts + metadata to the latest state.
+            } else if (msg.role === "assistant") {
+              // Only continuations and completed client tools can change a
+              // saved assistant message. Never replace a stored user turn.
+              const continuation = msg.id === responseMessage.id;
+              if (
+                !continuation &&
+                JSON.stringify(stored.get(msg.id)?.parts) ===
+                  JSON.stringify(msg.parts)
+              )
+                continue;
               await db
                 .update(messages)
                 .set({
-                  parts: msg.parts as unknown as Record<string, unknown>,
-                  metadata: (msg.metadata as
-                    | Record<string, unknown>
-                    | undefined) ?? { model: effectiveModelId },
+                  parts: msg.parts,
+                  ...(continuation
+                    ? { metadata: msg.metadata ?? { model: effectiveModelId } }
+                    : {}),
                 })
-                .where(eq(messages.id, msg.id));
-            } else if (msg.role === "assistant") {
-              // Existing prior assistant message — its parts may have changed
-              // client-side since we last saved (e.g. a client-side tool call
-              // got fulfilled via addToolOutput between turns). Re-write parts
-              // so the tool result persists for future reloads.
-              //
-              // User messages are intentionally NOT updated here: the client
-              // only knows the user's typed text, but the server-side prepend
-              // attaches <attached_document> parts that are already in the
-              // DB. Overwriting with the client version would strip them.
-              await db
-                .update(messages)
-                .set({ parts: msg.parts as unknown as Record<string, unknown> })
-                .where(eq(messages.id, msg.id));
+                .where(
+                  and(
+                    eq(messages.id, msg.id),
+                    eq(messages.conversationId, conversation.id),
+                    eq(messages.role, "assistant"),
+                  ),
+                );
             }
           }
 
@@ -649,11 +675,19 @@ router.post("/", async (req: ProjectRequest, res) => {
                 eq(conversations.projectId, projectId),
               ),
             );
-          if (conv?.title === "New Chat") {
-            const firstUserMsg = allMessages.find((m) => m.role === "user");
+          if (
+            conv?.title === "New Chat" &&
+            !streamFailed &&
+            !isAborted &&
+            !abortSignal.aborted
+          ) {
+            const firstUserMsg = allMessages.find(
+              (m) => m.role === "user" && !skipped.has(m.id),
+            );
             const title = await generateConversationTitle(
               firstUserMsg,
               resolvedModelReference,
+              abortSignal,
             );
             await db
               .update(conversations)
@@ -699,7 +733,7 @@ router.post("/", async (req: ProjectRequest, res) => {
 
           // Skip the "response complete" desktop notification when the user
           // clicked stop — the run didn't finish, it was cancelled.
-          if (!isAborted) {
+          if (!streamFailed && !isAborted && !abortSignal.aborted) {
             const assistantText =
               responseMessage.parts
                 ?.filter(
@@ -776,14 +810,12 @@ router.delete("/", async (req: ProjectRequest, res) => {
   const db = getDb();
   const { projectId } = req.params;
 
-  const convIds = await db
+  const convIds = db
     .select({ id: conversations.id })
     .from(conversations)
     .where(eq(conversations.projectId, projectId));
 
-  for (const { id } of convIds) {
-    await db.delete(messages).where(eq(messages.conversationId, id));
-  }
+  await db.delete(messages).where(inArray(messages.conversationId, convIds));
 
   // Touch project updated_at (like Laravel's $project->touch())
   await db
@@ -799,6 +831,7 @@ router.delete("/", async (req: ProjectRequest, res) => {
 async function generateConversationTitle(
   firstUserMessage: UIMessage | undefined,
   resolved: ResolvedModelReference,
+  abortSignal: AbortSignal,
 ): Promise<string> {
   if (!firstUserMessage) return "New Chat";
 
@@ -821,6 +854,7 @@ async function generateConversationTitle(
     // no reasoning options are sent.
     const { text } = await generateText({
       model: resolveModel(resolved),
+      abortSignal,
       system:
         "Generate a short, descriptive title for a conversation based on the user's first message. Max 50 characters. No quotes. Just the title.",
       prompt: userText,

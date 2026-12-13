@@ -293,7 +293,7 @@ test("discovery preserves unknown and empty lists, falls back on failures, and r
   updated.openai.models["gpt-5"].reasoning = false;
   const h = catalogHarness({ response: updated });
   let now = 0;
-  let mode = "ok";
+  let mode = "locked";
   let requests = 0;
   const registry = loadModule<typeof import("./model-registry.js")>(
     "./model-registry.ts",
@@ -301,7 +301,7 @@ test("discovery preserves unknown and empty lists, falls back on failures, and r
       "./model-catalog.js": h.api,
       "../settings.js": {
         getConfiguredProviders: () => ({ openai: true }),
-        getApiKey: () => "fixture-key",
+        getApiKey: () => (mode === "locked" ? undefined : "fixture-key"),
         getGatewayProviderModels: () => [],
       },
     },
@@ -325,6 +325,8 @@ test("discovery preserves unknown and empty lists, falls back on failures, and r
       },
     },
   );
+  assert.equal((await registry.fetchAvailableModels()).length, 0);
+  mode = "ok";
   const first = await registry.fetchAvailableModels();
   assert.equal(first.length, 4);
   assert.equal(first.find((m) => m.id === "gpt-10-future")?.pricing, undefined);
@@ -368,6 +370,45 @@ test("discovery preserves unknown and empty lists, falls back on failures, and r
   now += 300_001;
   mode = "fail";
   assert.equal((await registry.fetchAvailableModels()).length, 0);
+});
+
+test("Gemini access denial overrides discovery until credentials change", async () => {
+  const registry = loadModule<typeof import("./model-registry.js")>(
+    "./model-registry.ts",
+    {
+      "./model-catalog.js": catalogHarness().api,
+      "../settings.js": {
+        getConfiguredProviders: () => ({ gemini: true }),
+        getApiKey: () => "fixture",
+        getGatewayProviderModels: () => [],
+      },
+    },
+    {
+      fetch: async () =>
+        Response.json({
+          models: ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite"].map(
+            (id) => ({
+              name: "models/" + id,
+              supportedGenerationMethods: ["generateContent"],
+            }),
+          ),
+        }),
+    },
+  );
+  const legacy = "gemini-2.5-flash-lite";
+  const first = await registry.fetchAvailableModels();
+  assert.equal(first[0].id, "gemini-3.5-flash-lite");
+  assert.match(first[1].name, /prior access only/);
+  registry.recordModelAccessError(legacy, "network timeout");
+  assert.equal((await registry.fetchAvailableModels()).length, 2);
+  registry.recordModelAccessError(
+    legacy,
+    "This model models/gemini-2.5-flash-lite is no longer available to new users.",
+  );
+  registry.invalidateModelCache("openai");
+  assert.equal((await registry.fetchAvailableModels()).length, 1);
+  registry.invalidateModelCache("gemini");
+  assert.equal((await registry.fetchAvailableModels()).length, 2);
 });
 
 test("chat image validation honors explicit catalog capabilities before reading image files", async () => {
@@ -418,6 +459,7 @@ test("chat image validation honors explicit catalog capabilities before reading 
     let status: number | undefined;
     let body: { error: string } | undefined;
     const res = {
+      once() {},
       status(value: number) {
         status = value;
         return res;

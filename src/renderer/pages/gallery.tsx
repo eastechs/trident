@@ -454,13 +454,13 @@ function GalleryView({
     (location.state as { focusImageId?: string } | null)?.focusImageId ?? null;
   const consumedFocusRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!focusImageId || consumedFocusRef.current === focusImageId) return;
+    if (!focusImageId || consumedFocusRef.current === location.key) return;
     const image = localImages.find((i) => i.id === focusImageId);
     if (image) {
       openImage({ id: image.id, name: image.name });
-      consumedFocusRef.current = focusImageId;
+      consumedFocusRef.current = location.key;
     }
-  }, [focusImageId, localImages, openImage]);
+  }, [location.key, focusImageId, localImages, openImage]);
 
   const closeTab = useCallback(
     (tabId: string, e: React.MouseEvent) => {

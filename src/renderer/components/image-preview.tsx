@@ -318,10 +318,12 @@ function MetadataPill({
 function MetadataPanel({
   image,
   projectId,
+  onConversationCreated,
   defaultOpen,
 }: {
   image: ImageData;
   projectId: string;
+  onConversationCreated?: (conversation: ConversationData) => void;
   defaultOpen: boolean;
 }) {
   const meta: ImageMetadata = image.metadata ?? {};
@@ -388,6 +390,7 @@ function MetadataPanel({
             // navigation will still land on the new conversation, the
             // textarea just won't be pre-populated.
           }
+          onConversationCreated?.(conversation);
           navigate(`/projects/${projectId}`, {
             state: { focusConversationIdRight: conversation.id },
           });
@@ -403,7 +406,7 @@ function MetadataPanel({
           setCreatingChat(false);
         });
     },
-    [creatingChat, meta.prompt, navigate, projectId],
+    [creatingChat, meta.prompt, navigate, projectId, onConversationCreated],
   );
 
   return (
@@ -503,10 +506,12 @@ function MetadataPanel({
 export function ImagePreview({
   image,
   projectId,
+  onConversationCreated,
   defaultDetailsOpen = true,
 }: {
   image: ImageData;
   projectId: string;
+  onConversationCreated?: (conversation: ConversationData) => void;
   // Whether the generation-details drawer starts expanded. The gallery
   // surfaces details prominently (true), the project's chat view defers
   // to the image itself and starts collapsed (false).
@@ -526,6 +531,7 @@ export function ImagePreview({
         key={image.id}
         image={image}
         projectId={projectId}
+        onConversationCreated={onConversationCreated}
         defaultOpen={defaultDetailsOpen}
       />
     </TooltipProvider>

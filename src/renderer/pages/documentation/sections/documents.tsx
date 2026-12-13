@@ -85,7 +85,7 @@ export default function Documents() {
         </li>
         <li>
           <strong>Revert</strong> &mdash; click Revert to discard unsaved
-          changes and reload from disk.
+          changes and restore the last version saved in Trident.
         </li>
       </ul>
       <p>

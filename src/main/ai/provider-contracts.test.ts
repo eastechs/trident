@@ -6,6 +6,9 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { createAzure } from "@ai-sdk/azure";
 import { createVertexAnthropic } from "@ai-sdk/google-vertex/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
+import { convertToModelMessages, streamText, type UIMessage } from "ai";
+import * as geminiAccess from "./gemini-access.js";
+import { replayOpenAIMessage } from "./replay.js";
 import { OAuth2Client } from "google-auth-library";
 import ts from "typescript";
 import * as providerConfig from "./provider-config.js";
@@ -27,7 +30,11 @@ import {
   type BedrockProviderConfig,
   type ResolvedModelReference,
 } from "./provider-config.js";
-import { getProviderOptions, type EffortLevel } from "./providers.js";
+import {
+  anthropicWebSearch,
+  getProviderOptions,
+  type EffortLevel,
+} from "./providers.js";
 import {
   parseGatewayProviderPayload,
   vertexOAuthValidationRequest,
@@ -265,6 +272,7 @@ test("the model catalog exposes reasoning for new model families and gateway dep
       exports,
       require: (id: string) => {
         if (id === "./provider-config.js") return providerConfig;
+        if (id === "./gemini-access.js") return geminiAccess;
         if (id === "./model-catalog.js") return modelCatalog;
         assert.equal(id, "../settings.js");
         return {
@@ -540,11 +548,8 @@ test("Bedrock Fable options use adaptive effort and preserve the opaque-profile 
   );
 });
 
-test("adaptive thinking is limited to Claude 4.5 and newer", () => {
-  // 4.5-generation and later accept adaptive thinking plus the effort knob.
+test("adaptive thinking starts at Claude 4.6", () => {
   for (const id of [
-    "claude-sonnet-4-5-20250929",
-    "claude-haiku-4-5",
     "claude-sonnet-4-6",
     "claude-opus-4-7",
     "claude-opus-4-8",
@@ -556,6 +561,10 @@ test("adaptive thinking is limited to Claude 4.5 and newer", () => {
   // Older thinking-capable models take budget-based thinking only. Dated
   // Claude 4 IDs must not read their date suffix as a minor version.
   for (const id of [
+    "claude-sonnet-4-5-20250929",
+    "claude-haiku-4-5",
+    "claude-haiku-4-5-20251001",
+    "claude-opus-4-5",
     "claude-3-7-sonnet-20250219-v1:0",
     "claude-3-7-sonnet",
     "claude-opus-4-1",
@@ -565,6 +574,120 @@ test("adaptive thinking is limited to Claude 4.5 and newer", () => {
   ]) {
     assert.equal(supportsAdaptiveThinking(id), false, id);
   }
+});
+
+test("Haiku 4.5 sends manual thinking and direct web search without code execution", async () => {
+  const id = "claude-haiku-4-5-20251001";
+  let body: Record<string, any> | undefined;
+  const client = createAnthropic({
+    apiKey: "test-key",
+    fetch: async (_url, init) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        {
+          headers: { "content-type": "text/event-stream" },
+        },
+      );
+    },
+  });
+  async function request(model: string) {
+    const resolved = resolvedDirectModelReference(model);
+    const result = streamText({
+      model: client(model),
+      prompt: "test",
+      tools: { WebSearch: anthropicWebSearch(resolved.capabilityModelId) },
+      providerOptions: getProviderOptions(resolved, { effort: "medium" }),
+    });
+    await result.consumeStream();
+  }
+  await request(id);
+  assert.deepEqual(body?.tools, [
+    { type: "web_search_20250305", name: "web_search", max_uses: 5 },
+  ]);
+  assert.deepEqual(body?.thinking, { type: "enabled", budget_tokens: 8192 });
+  assert.equal(body?.output_config?.effort, undefined);
+  await request("claude-sonnet-4-6");
+  assert.equal(body?.tools[0].type, "web_search_20260209");
+
+  const bedrock = resolvedGatewayModelReference({
+    providerId: "bedrock",
+    id: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+  });
+  assert.deepEqual(
+    getProviderOptions(bedrock, { effort: "low" }).bedrock?.reasoningConfig,
+    { type: "enabled", budgetTokens: 4096 },
+  );
+});
+
+test("OpenAI replays stopped answers as local text, preserving completed references", async () => {
+  const partial: UIMessage = {
+    id: "partial",
+    role: "assistant",
+    parts: [
+      {
+        type: "reasoning",
+        state: "done",
+        text: "summary",
+        providerMetadata: { openai: { itemId: "rs_aborted" } },
+      },
+      {
+        type: "text",
+        state: "streaming",
+        text: "1 2 3",
+        providerMetadata: { openai: { itemId: "msg_aborted" } },
+      },
+    ],
+  };
+  const complete: UIMessage = {
+    id: "complete",
+    role: "assistant",
+    metadata: { usage: { completion_tokens: 3 } },
+    parts: [
+      {
+        type: "text",
+        state: "done",
+        text: "before",
+        providerMetadata: { openai: { itemId: "msg_complete" } },
+      },
+    ],
+  };
+  const history: UIMessage[] = [
+    { id: "u1", role: "user", parts: [{ type: "text", text: "hello" }] },
+    complete,
+    { id: "u2", role: "user", parts: [{ type: "text", text: "count" }] },
+    partial,
+    { id: "u3", role: "user", parts: [{ type: "text", text: "continue" }] },
+  ];
+  let input: any[] = [];
+  const client = createOpenAI({
+    apiKey: "test-key",
+    fetch: async (_url, init) => {
+      input = JSON.parse(String(init?.body)).input;
+      return new Response("data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  const id = "gpt-4.1-mini";
+  const result = streamText({
+    model: client(id),
+    messages: await convertToModelMessages(history.map(replayOpenAIMessage)),
+    providerOptions: getProviderOptions(resolvedDirectModelReference(id)),
+  });
+  await result.consumeStream();
+  assert.ok(
+    input.some(
+      (item) => item.type === "item_reference" && item.id === "msg_complete",
+    ),
+  );
+  assert.ok(
+    input.some(
+      (item) => item.role === "assistant" && item.content[0].text === "1 2 3",
+    ),
+  );
+  assert.doesNotMatch(JSON.stringify(input), /_aborted/);
+  assert.match(JSON.stringify(partial), /msg_aborted/);
 });
 
 test("gateway payload parsing enforces complete auth replacement", () => {

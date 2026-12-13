@@ -2,7 +2,7 @@ import { resolveModelMetadata } from "./model-catalog.js";
 import { createHash } from "crypto";
 import { fromNodeProviderChain } from "@aws-sdk/credential-providers";
 import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
-import { createAnthropic } from "@ai-sdk/anthropic";
+import { anthropic, createAnthropic } from "@ai-sdk/anthropic";
 import { createAzure } from "@ai-sdk/azure";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createVertex } from "@ai-sdk/google-vertex";
@@ -17,6 +17,7 @@ import {
   classifyModelReference,
   gatewayConfiguredModel,
   isBedrockAnthropicModelId,
+  isClaudeVersionAtLeast,
   isOpenAIGptVersionAtLeast,
   resolvedDirectModelReference,
   resolvedGatewayModelReference,
@@ -41,6 +42,18 @@ export function isEffortLevel(value: unknown): value is EffortLevel {
 }
 
 export type ProviderName = ProviderId;
+
+// The newer search tool implicitly enables code execution. Older models
+// reject the entire request even when the user never asks to search.
+export function anthropicWebSearch(capabilityModelId: string) {
+  const dynamic =
+    isClaudeVersionAtLeast(capabilityModelId, 4, 6) ||
+    capabilityModelId === "claude-mythos-preview";
+  const tools = anthropic.tools;
+  return dynamic
+    ? tools.webSearch_20260209({ maxUses: 5 })
+    : tools.webSearch_20250305({ maxUses: 5 });
+}
 
 export class ModelReferenceError extends Error {
   constructor(message: string) {
@@ -278,7 +291,7 @@ const THINKING_BUDGET_BY_EFFORT: Record<EffortLevel, number> = {
 
 /**
  * Anthropic-shaped thinking options for a Claude model, whatever route it is
- * reached through. Claude 4.5 and newer take adaptive thinking plus the effort
+ * reached through. Claude 4.6 and newer take adaptive thinking plus the effort
  * knob; older thinking-capable models reject that shape and take an explicit
  * budget instead.
  */
@@ -411,7 +424,7 @@ export function getProviderOptions(
       return { bedrock: { reasoningConfig: { maxReasoningEffort: effort } } };
     }
     // maxReasoningEffort becomes `output_config.effort` for Claude on Bedrock,
-    // which models older than 4.5 reject alongside adaptive thinking, so the
+    // which models older than 4.6 reject alongside adaptive thinking, so the
     // budget path omits it.
     return supportsAdaptiveThinking(resolved.capabilityModelId)
       ? {

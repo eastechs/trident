@@ -24,12 +24,7 @@ async function verifyOpenAIRequests() {
     },
   });
 
-  const models = [
-    "gpt-image-2",
-    "gpt-image-1.5",
-    "gpt-image-1",
-    "gpt-image-1-mini",
-  ];
+  const models = ["gpt-image-2"];
 
   for (const model of models) {
     const result = await generateImage({

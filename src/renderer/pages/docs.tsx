@@ -16,7 +16,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { useDocumentTitle } from "@/hooks/use-document-title";
-import { api_get, api_post, api_put, api_patch, api_delete } from "@/lib/api";
+import { api_get, api_post, api_patch, api_delete } from "@/lib/api";
 import {
   ArrowLeftIcon,
   ChevronRightIcon,
@@ -36,7 +36,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import type { EditorHandle } from "@/components/editor";
+import { useDocumentSaves } from "@/hooks/use-document-saves";
 import { MilkdownEditorWrapper } from "@/components/editor";
 import { ProjectSearchTrigger } from "@/components/command-palette";
 import { HelpSidebarButton } from "@/components/help-sidebar-button";
@@ -322,19 +322,25 @@ function DocsView({
 
     return null;
   });
-  const [tabContent, setTabContent] = useState<Record<string, string>>({});
-  const [dirtyTabs, setDirtyTabs] = useState<Record<string, boolean>>({});
-  const [saveStatus, setSaveStatus] = useState<
-    Record<string, "idle" | "saving" | "saved">
-  >({});
+  const {
+    tabContent,
+    setTabContent,
+    dirtyTabs,
+    saveStatus,
+    autosaveEnabled,
+    toggleAutosave,
+    editorRefs,
+    saveDocument,
+    handleContentChange,
+    markSaved,
+    closeEditor,
+    cancelTimer,
+  } = useDocumentSaves(project.id);
   const [editorKeys, setEditorKeys] = useState<Record<string, number>>({});
-  const [autosaveEnabled, setAutosaveEnabled] = useState(true);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
-  const editorRefs = useRef<Record<string, EditorHandle | null>>({});
-  const autosaveTimerRef = useRef<Record<string, NodeJS.Timeout>>({});
   const renameInputRef = useRef<HTMLInputElement>(null);
   const renameStartTime = useRef<number>(0);
   const [fileListRenamingId, setFileListRenamingId] = useState<string | null>(
@@ -401,12 +407,6 @@ function DocsView({
   }, [fileListRenamingId]);
 
   useEffect(() => {
-    api_get<{ enabled: boolean }>("/api/settings/autosave")
-      .then((data) => setAutosaveEnabled(data.enabled))
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
     api_get<{ enabled: boolean }>("/api/settings/trash")
       .then((data) => setTrashEnabled(data.enabled))
       .catch(() => {});
@@ -432,47 +432,14 @@ function DocsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTabId, project.id]);
 
-  const saveDocument = useCallback(
-    (tabId: string) => {
-      const editorRef = editorRefs.current[tabId];
-
-      if (!editorRef) {
-        return;
-      }
-
-      const content = editorRef.getMarkdown();
-      setSaveStatus((prev) => ({ ...prev, [tabId]: "saving" }));
-
-      api_put(`/api/projects/${project.id}/documents/${tabId}/content`, {
-        content,
-      })
-        .then(() => {
-          setDirtyTabs((prev) => ({ ...prev, [tabId]: false }));
-          setTabContent((prev) => ({ ...prev, [tabId]: content }));
-          setSaveStatus((prev) => ({ ...prev, [tabId]: "saved" }));
-          setTimeout(() => {
-            setSaveStatus((prev) => ({ ...prev, [tabId]: "idle" }));
-          }, 2000);
-        })
-        .catch((error) => {
-          console.error("Failed to save:", error);
-          setSaveStatus((prev) => ({ ...prev, [tabId]: "idle" }));
-        });
-    },
-    [project.id],
-  );
-
   const revertDocument = useCallback(
     (tabId: string) => {
+      cancelTimer(tabId);
       api_get<{ content: string | null }>(
         `/api/projects/${project.id}/documents/${tabId}`,
       )
         .then((data) => {
-          setTabContent((prev) => ({
-            ...prev,
-            [tabId]: data.content ?? "",
-          }));
-          setDirtyTabs((prev) => ({ ...prev, [tabId]: false }));
+          markSaved(tabId, data.content ?? "");
           setEditorKeys((prev) => ({
             ...prev,
             [tabId]: (prev[tabId] ?? 0) + 1,
@@ -480,36 +447,7 @@ function DocsView({
         })
         .catch(console.error);
     },
-    [project.id],
-  );
-
-  const handleContentChange = useCallback(
-    (tabId: string, markdown: string) => {
-      const savedContent = tabContent[tabId] ?? "";
-      const isDirty = markdown !== savedContent;
-
-      setDirtyTabs((prev) => {
-        if (prev[tabId] === isDirty) {
-          return prev;
-        }
-
-        return { ...prev, [tabId]: isDirty };
-      });
-
-      if (isDirty && autosaveEnabled) {
-        if (autosaveTimerRef.current[tabId]) {
-          clearTimeout(autosaveTimerRef.current[tabId]);
-        }
-
-        autosaveTimerRef.current[tabId] = setTimeout(() => {
-          saveDocument(tabId);
-        }, 2000);
-      } else if (!isDirty && autosaveTimerRef.current[tabId]) {
-        clearTimeout(autosaveTimerRef.current[tabId]);
-        delete autosaveTimerRef.current[tabId];
-      }
-    },
-    [autosaveEnabled, saveDocument, tabContent],
+    [project.id, markSaved, cancelTimer],
   );
 
   useEffect(() => {
@@ -526,19 +464,6 @@ function DocsView({
 
     return () => window.removeEventListener("keydown", handler);
   }, [activeTabId, saveDocument]);
-
-  const toggleAutosave = useCallback((enabled: boolean) => {
-    setAutosaveEnabled(enabled);
-    api_put("/api/settings/autosave", { enabled }).catch(console.error);
-  }, []);
-
-  useEffect(() => {
-    const timers = autosaveTimerRef.current;
-
-    return () => {
-      Object.values(timers).forEach(clearTimeout);
-    };
-  }, []);
 
   const openDocument = useCallback(
     (doc: { id: string; name: string }) => {
@@ -566,14 +491,13 @@ function DocsView({
     null;
   const consumedFocusRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!focusDocumentId || consumedFocusRef.current === focusDocumentId)
-      return;
+    if (!focusDocumentId || consumedFocusRef.current === location.key) return;
     const doc = localDocuments.find((d) => d.id === focusDocumentId);
     if (doc) {
       openDocument({ id: doc.id, name: doc.name });
-      consumedFocusRef.current = focusDocumentId;
+      consumedFocusRef.current = location.key;
     }
-  }, [focusDocumentId, localDocuments, openDocument]);
+  }, [location.key, focusDocumentId, localDocuments, openDocument]);
 
   const addDocument = useCallback(() => {
     if (isCreating) {
@@ -610,36 +534,7 @@ function DocsView({
   const closeTab = useCallback(
     async (tabId: string, e: React.MouseEvent) => {
       e.stopPropagation();
-
-      if (autosaveTimerRef.current[tabId]) {
-        clearTimeout(autosaveTimerRef.current[tabId]);
-        delete autosaveTimerRef.current[tabId];
-      }
-
-      // Flush unsaved edits before the editor unmounts: once the tab leaves
-      // the tabs.map() the editor instance is gone and getMarkdown() returns
-      // null, silently dropping the user's changes. Compare live editor
-      // content to last-saved (tabContent) directly rather than checking
-      // dirtyTabs — the dirty flag is set by the editor's 1s onChange poll,
-      // so closing within 1s of a keystroke would leave dirty=false and skip
-      // the save.
-      const editorRef = editorRefs.current[tabId];
-      if (editorRef) {
-        const liveContent = editorRef.getMarkdown();
-        const savedContent = tabContent[tabId] ?? "";
-        if (liveContent !== savedContent) {
-          try {
-            await api_put(
-              `/api/projects/${project.id}/documents/${tabId}/content`,
-              { content: liveContent },
-            );
-          } catch (error) {
-            console.error("Failed to flush unsaved changes on close:", error);
-          }
-        }
-      }
-
-      delete editorRefs.current[tabId];
+      if (!(await closeEditor(tabId))) return;
 
       setTabs((prev) => {
         const next = prev.filter((t) => t.id !== tabId);
@@ -652,24 +547,6 @@ function DocsView({
 
         return next;
       });
-      setTabContent((prev) => {
-        const next = { ...prev };
-        delete next[tabId];
-
-        return next;
-      });
-      setDirtyTabs((prev) => {
-        const next = { ...prev };
-        delete next[tabId];
-
-        return next;
-      });
-      setSaveStatus((prev) => {
-        const next = { ...prev };
-        delete next[tabId];
-
-        return next;
-      });
       setEditorKeys((prev) => {
         const next = { ...prev };
         delete next[tabId];
@@ -677,7 +554,7 @@ function DocsView({
         return next;
       });
     },
-    [activeTabId, project.id, tabContent],
+    [activeTabId, closeEditor],
   );
 
   const handleFileListRename = useCallback((id: string, name: string) => {
@@ -1080,6 +957,9 @@ function DocsView({
                 ) : (
                   tabs.map((tab) => (
                     <div
+                      data-active-editor={
+                        tab.id === activeTabId ? true : undefined
+                      }
                       key={tab.id}
                       className={
                         tab.id === activeTabId
@@ -1097,12 +977,7 @@ function DocsView({
                           onChange={(markdown) =>
                             handleContentChange(tab.id, markdown)
                           }
-                          onReady={(markdown) => {
-                            setTabContent((prev) => ({
-                              ...prev,
-                              [tab.id]: markdown,
-                            }));
-                          }}
+                          onReady={(markdown) => markSaved(tab.id, markdown)}
                         />
                       ) : (
                         <div className="flex flex-1 items-center justify-center text-neutral-400">

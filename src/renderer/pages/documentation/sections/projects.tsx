@@ -51,7 +51,10 @@ export default function Projects() {
       <p>
         All project files are stored locally on your computer in{" "}
         <code>~/Trident/Projects/</code>. Each project gets its own folder
-        containing its documents and images. Nothing is uploaded to the cloud.
+        containing its documents and images. Chat and image requests share the
+        relevant content with the provider you select. If you enable semantic
+        indexing and configure an OpenAI key, Trident also sends document text,
+        image names and generation prompts to OpenAI for indexing.
       </p>
 
       <Alert className="my-6">

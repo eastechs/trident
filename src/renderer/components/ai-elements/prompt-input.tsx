@@ -195,7 +195,7 @@ export interface AttachmentsContext {
 
 export interface TextInputContext {
   value: string;
-  setInput: (v: string) => void;
+  setInput: React.Dispatch<React.SetStateAction<string>>;
   clear: () => void;
 }
 
@@ -876,8 +876,8 @@ export const PromptInput = ({
         // throws "not-sent" when bailing on empty text / mid-stream, and
         // the textarea was cleared synchronously above. Restore the draft
         // unless the user already typed something new in the gap.
-        if (usingProvider && controller.textInput.value === "") {
-          controller.textInput.setInput(text);
+        if (usingProvider) {
+          controller.textInput.setInput((current) => current || text);
         }
       }
     },
@@ -973,7 +973,7 @@ export const PromptInputTextarea = ({
           'button[type="submit"]',
         ) as HTMLButtonElement | null;
 
-        if (submitButton?.disabled) {
+        if (!submitButton || submitButton.disabled) {
           return;
         }
 

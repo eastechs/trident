@@ -19,7 +19,7 @@ interface NativeMenuActions {
  */
 export function printDocumentContent(title: string): void {
   const proseMirror = document.querySelector(
-    ".flex-1:not(.hidden) .ProseMirror",
+    "[data-active-editor] .ProseMirror",
   );
 
   if (!proseMirror) {

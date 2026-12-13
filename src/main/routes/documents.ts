@@ -1,12 +1,12 @@
 import { Router, type Request } from "express";
 import { eq, and, sql } from "drizzle-orm";
 import fs from "fs";
-import os from "os";
 import path from "path";
 import { shell } from "electron";
 import { getDb } from "../database.js";
 import { documents } from "../db/schema.js";
-import { safePathInside } from "../safe-paths.js";
+import { buildFrontmatter, renameDocumentFile } from "../document-files.js";
+import { safePathInside, renameWouldOverwrite } from "../safe-paths.js";
 import { getSetting } from "../settings.js";
 import { embedDocument } from "../ai/embeddings.js";
 
@@ -32,37 +32,53 @@ router.post("/", async (req: ProjectRequest, res) => {
     return;
   }
 
-  const userDir = path.join(os.homedir(), project.path, "documents", "user");
+  const userDir = safePathInside(
+    `${project.path}/documents`,
+    `${project.path}/documents/user`,
+  );
   fs.mkdirSync(userDir, { recursive: true });
 
-  // Find next available "Untitled N" name
-  const existing = fs
-    .readdirSync(userDir)
-    .filter((f) => f.endsWith(".md"))
-    .map((f) => path.basename(f, ".md"));
+  // Check both the library and disk inside the serialized PGlite transaction.
+  // A missing mirror must not leave two documents sharing one filename.
+  const document = await db.transaction(async (tx) => {
+    const rows = await tx
+      .select({ name: documents.name })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.projectId, projectId),
+          eq(documents.directory, "user"),
+        ),
+      );
+    const existing = new Set(
+      [...fs.readdirSync(userDir), ...rows.map((row) => `${row.name}.md`)].map(
+        (name) => name.toLowerCase(),
+      ),
+    );
+    let number = 1;
+    while (existing.has(`untitled ${number}.md`)) number++;
+    const filename = `Untitled ${number}`;
+    const docPath = `${project.path}/documents/user/${filename}.md`;
+    const [doc] = await tx
+      .insert(documents)
+      .values({
+        projectId,
+        name: filename,
+        path: docPath,
+        directory: "user",
+        content: "",
+        createdBy: "user",
+      })
+      .returning();
+    fs.writeFileSync(
+      path.join(userDir, `${filename}.md`),
+      buildFrontmatter(doc.id, doc.name, "user", "user"),
+      { flag: "wx" },
+    );
+    return doc;
+  });
 
-  let number = 1;
-  while (existing.includes(`Untitled ${number}`)) number++;
-  const filename = `Untitled ${number}`;
-  const docPath = `${project.path}/documents/user/${filename}.md`;
-
-  const [document] = await db
-    .insert(documents)
-    .values({
-      projectId,
-      name: filename,
-      path: docPath,
-      directory: "user",
-      content: "",
-      createdBy: "user",
-    })
-    .returning();
-
-  const now = new Date().toISOString();
-  const frontMatter = `---\nuuid: ${document.id}\nname: ${document.name}\ncreated_by: user\nlast_edited_by: user\nupdated_at: ${now}\n---\n`;
-  fs.writeFileSync(path.join(os.homedir(), docPath), frontMatter);
-
-  res.json({ id: document.id, filename });
+  res.json({ id: document.id, filename: document.name });
 });
 
 // ─── Show (get document metadata + content) ────────────────
@@ -98,7 +114,7 @@ router.get("/:docId", async (req: DocRequest, res) => {
 router.patch("/:docId", async (req: DocRequest, res) => {
   const db = getDb();
   const { name } = req.body;
-  if (!name) {
+  if (typeof name !== "string" || !name) {
     res.status(422).json({ error: "Name is required" });
     return;
   }
@@ -161,26 +177,13 @@ router.patch("/:docId", async (req: DocRequest, res) => {
   );
   const newFullPath = safePathInside(`${project.path}/documents`, newDocPath);
 
-  // Rename file on disk
-  if (fs.existsSync(oldFullPath)) {
-    fs.renameSync(oldFullPath, newFullPath);
+  if (renameWouldOverwrite(oldFullPath, newFullPath)) {
+    res
+      .status(409)
+      .json({ error: `A document named '${safeName}' already exists.` });
+    return;
   }
-
-  // Update frontmatter in file
-  let content = "";
-  try {
-    content = fs.readFileSync(newFullPath, "utf-8");
-  } catch {
-    /* empty */
-  }
-  const now = new Date().toISOString();
-  const createdBy = document.createdBy ?? "user";
-  const lastEditedBy = document.lastEditedBy ?? "user";
-  content = content.replace(
-    /^---\s*\n.*?\n---\s*\n/s,
-    `---\nuuid: ${document.id}\nname: ${safeName}\ncreated_by: ${createdBy}\nlast_edited_by: ${lastEditedBy}\nupdated_at: ${now}\n---\n`,
-  );
-  fs.writeFileSync(newFullPath, content);
+  renameDocumentFile({ ...document, name: safeName }, oldFullPath, newFullPath);
 
   // Update database
   await db
@@ -196,7 +199,7 @@ router.patch("/:docId", async (req: DocRequest, res) => {
 router.put("/:docId/content", async (req: DocRequest, res) => {
   const db = getDb();
   const { content } = req.body;
-  if (content === undefined) {
+  if (typeof content !== "string") {
     res.status(422).json({ error: "Content is required" });
     return;
   }
@@ -225,19 +228,20 @@ router.put("/:docId/content", async (req: DocRequest, res) => {
     return;
   }
 
-  await db
-    .update(documents)
-    .set({ content, lastEditedBy: "user", updatedAt: new Date() })
-    .where(eq(documents.id, document.id));
-
-  // Write to disk with frontmatter. Boundary at the documents tree so a
-  // symlink planted anywhere on the path (bucket dir, leaf file) can't
-  // divert the write outside the project.
-  const createdBy = document.createdBy ?? "user";
-  const now = new Date().toISOString();
-  const frontMatter = `---\nuuid: ${document.id}\nname: ${document.name}\ncreated_by: ${createdBy}\nlast_edited_by: user\nupdated_at: ${now}\n---\n`;
   const fullPath = safePathInside(`${project.path}/documents`, document.path);
-  fs.writeFileSync(fullPath, frontMatter + content);
+  const frontMatter = buildFrontmatter(
+    document.id,
+    document.name,
+    document.createdBy ?? "user",
+    "user",
+  );
+  await db.transaction(async (tx) => {
+    await tx
+      .update(documents)
+      .set({ content, lastEditedBy: "user", updatedAt: new Date() })
+      .where(eq(documents.id, document.id));
+    fs.writeFileSync(fullPath, frontMatter + content);
+  });
 
   res.json({ success: true });
 
@@ -266,20 +270,10 @@ router.delete("/:docId", async (req: DocRequest, res) => {
     return;
   }
 
-  const fullPath = path.join(os.homedir(), document.path);
-
-  if (getSetting("useTrash")) {
-    try {
-      await shell.trashItem(fullPath);
-    } catch {
-      /* file might not exist */
-    }
-  } else {
-    try {
-      fs.unlinkSync(fullPath);
-    } catch {
-      /* file might not exist */
-    }
+  const fullPath = safePathInside("Trident/Projects", document.path, false);
+  if (fs.lstatSync(fullPath, { throwIfNoEntry: false })) {
+    if (getSetting("useTrash")) await shell.trashItem(fullPath);
+    else fs.unlinkSync(fullPath);
   }
 
   await db.delete(documents).where(eq(documents.id, document.id));

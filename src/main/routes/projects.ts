@@ -3,15 +3,12 @@ import { eq, desc, sql } from "drizzle-orm";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { listConversations } from "./conversations.js";
+import { refreshDocumentFile } from "../document-files.js";
+import { safePathInside } from "../safe-paths.js";
 import { shell } from "electron";
 import { getDb } from "../database.js";
-import {
-  projects,
-  documents,
-  images,
-  conversations,
-  messages,
-} from "../db/schema.js";
+import { projects, documents, images, conversations } from "../db/schema.js";
 import { getSetting } from "../settings.js";
 import {
   decodeGatewayModelRef,
@@ -42,6 +39,14 @@ function resolveProvider(modelId: string): ProviderId | null {
 
 type ProjectRow = typeof projects.$inferSelect;
 
+function writeProjectMetadata(project: ProjectRow) {
+  const { id: uuid, name, description, path: directory } = project;
+  fs.writeFileSync(
+    safePathInside(directory, `${directory}/project.json`),
+    JSON.stringify({ uuid, name, description, path: directory }, null, 2),
+  );
+}
+
 function serializeProject(p: ProjectRow): Record<string, unknown> {
   return {
     id: p.id,
@@ -66,44 +71,41 @@ router.get("/", async (_req, res) => {
     .select()
     .from(projects)
     .orderBy(desc(projects.createdAt));
-
-  const projectsPayload = await Promise.all(
-    allProjects.map(async (project) => {
-      const [docCount] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(documents)
-        .where(eq(documents.projectId, project.id));
-      const [imgCount] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(images)
-        .where(eq(images.projectId, project.id));
-
-      const usedModels = await db
-        .selectDistinct({ model: conversations.model })
-        .from(conversations)
-        .where(eq(conversations.projectId, project.id));
-
-      const usedProviders = usedModels
-        .map((m) => m.model)
-        .filter(Boolean)
-        .map((model) => resolveProvider(model!))
-        .filter((provider): provider is ProviderId => provider !== null)
-        .filter((v, i, a) => a.indexOf(v) === i);
-
-      return {
-        id: project.id,
-        name: project.name,
-        description: project.description,
-        filesystem_root: project.filesystemRoot,
-        path: project.path,
-        created_at: project.createdAt,
-        updated_at: project.updatedAt,
-        document_count: docCount?.count ?? 0,
-        image_count: imgCount?.count ?? 0,
-        used_providers: usedProviders,
-      };
-    }),
+  const docCounts = await db
+    .select({ id: documents.projectId, count: sql<number>`count(*)::int` })
+    .from(documents)
+    .groupBy(documents.projectId);
+  const imageCounts = await db
+    .select({ id: images.projectId, count: sql<number>`count(*)::int` })
+    .from(images)
+    .groupBy(images.projectId);
+  const usedModels = await db
+    .selectDistinct({ id: conversations.projectId, model: conversations.model })
+    .from(conversations);
+  const docsByProject = new Map(docCounts.map((row) => [row.id, row.count]));
+  const imagesByProject = new Map(
+    imageCounts.map((row) => [row.id, row.count]),
   );
+  const providers = new Map<string, Set<ProviderId>>();
+  for (const { id, model } of usedModels) {
+    const provider = model && resolveProvider(model);
+    if (!provider) continue;
+    const used = providers.get(id) ?? new Set<ProviderId>();
+    used.add(provider);
+    providers.set(id, used);
+  }
+  const projectsPayload = allProjects.map((project) => ({
+    id: project.id,
+    name: project.name,
+    description: project.description,
+    filesystem_root: project.filesystemRoot,
+    path: project.path,
+    created_at: project.createdAt,
+    updated_at: project.updatedAt,
+    document_count: docsByProject.get(project.id) ?? 0,
+    image_count: imagesByProject.get(project.id) ?? 0,
+    used_providers: [...(providers.get(project.id) ?? [])],
+  }));
 
   res.json({
     projects: projectsPayload,
@@ -147,30 +149,7 @@ router.get("/:id", async (req, res) => {
     .where(eq(images.projectId, project.id))
     .orderBy(desc(images.createdAt));
 
-  const projectConversations = await db
-    .select()
-    .from(conversations)
-    .where(eq(conversations.projectId, project.id))
-    .orderBy(desc(conversations.updatedAt));
-
-  const convoPayload = await Promise.all(
-    projectConversations.map(async (c) => {
-      const [count] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(messages)
-        .where(eq(messages.conversationId, c.id));
-      return {
-        id: c.id,
-        project_id: c.projectId,
-        title: c.title,
-        side: c.side,
-        model: c.model,
-        created_at: c.createdAt,
-        updated_at: c.updatedAt,
-        message_count: count?.count ?? 0,
-      };
-    }),
-  );
+  const convoPayload = await listConversations(project.id);
 
   res.json({
     project: {
@@ -256,7 +235,7 @@ router.post("/", async (req, res) => {
     directoryPath = `Trident/Projects/${dirName}`;
     counter++;
   }
-  const fullPath = path.join(os.homedir(), directoryPath);
+  const fullPath = safePathInside("Trident/Projects", directoryPath);
 
   fs.mkdirSync(path.join(fullPath, "documents", "user"), { recursive: true });
 
@@ -277,19 +256,7 @@ router.post("/", async (req, res) => {
     })
     .returning();
 
-  fs.writeFileSync(
-    path.join(fullPath, "project.json"),
-    JSON.stringify(
-      {
-        uuid: project.id,
-        name: project.name,
-        description: project.description,
-        path: directoryPath,
-      },
-      null,
-      2,
-    ),
-  );
+  writeProjectMetadata(project);
 
   res.json(serializeProject(project));
 });
@@ -363,8 +330,8 @@ router.patch("/:id", async (req, res) => {
     }
 
     if (candidatePath !== existing.path) {
-      const oldFullPath = path.join(os.homedir(), existing.path);
-      const newFullPath = path.join(os.homedir(), candidatePath);
+      const oldFullPath = safePathInside("Trident/Projects", existing.path);
+      const newFullPath = safePathInside("Trident/Projects", candidatePath);
 
       try {
         if (fs.existsSync(oldFullPath)) {
@@ -438,20 +405,7 @@ router.patch("/:id", async (req, res) => {
     return;
   }
 
-  const fullPath = path.join(os.homedir(), updated.path);
-  fs.writeFileSync(
-    path.join(fullPath, "project.json"),
-    JSON.stringify(
-      {
-        uuid: updated.id,
-        name: updated.name,
-        description: updated.description,
-        path: updated.path,
-      },
-      null,
-      2,
-    ),
-  );
+  writeProjectMetadata(updated);
 
   res.json(serializeProject(updated));
 });
@@ -488,69 +442,69 @@ router.post("/:id/duplicate", async (req, res) => {
     counter++;
   }
 
-  const srcDir = path.join(os.homedir(), project.path);
-  const destDir = path.join(os.homedir(), newPath);
+  const srcDir = safePathInside("Trident/Projects", project.path);
+  const destDir = safePathInside("Trident/Projects", newPath);
   fs.cpSync(srcDir, destDir, { recursive: true });
 
-  const [newProject] = await db
-    .insert(projects)
-    .values({
-      name: newName,
-      description: project.description,
-      path: newPath,
-      filesystemRoot: project.filesystemRoot,
-      initialPrompt: project.initialPrompt,
-    })
-    .returning();
-
-  const projectDocs = await db
-    .select()
-    .from(documents)
-    .where(eq(documents.projectId, project.id));
-  for (const doc of projectDocs) {
-    const newDocPath = newPath + doc.path.substring(project.path.length);
-    await db.insert(documents).values({
-      projectId: newProject.id,
-      name: doc.name,
-      path: newDocPath,
-      content: doc.content,
-      directory: doc.directory,
-      createdBy: doc.createdBy,
-      lastEditedBy: doc.lastEditedBy,
-    });
-  }
-
-  const projectImages = await db
-    .select()
-    .from(images)
-    .where(eq(images.projectId, project.id));
-  for (const img of projectImages) {
-    const newImgPath = newPath + img.path.substring(project.path.length);
-    await db.insert(images).values({
-      projectId: newProject.id,
-      name: img.name,
-      path: newImgPath,
-      mimeType: img.mimeType,
-      createdBy: img.createdBy,
-      metadata: img.metadata,
-    });
-  }
-
-  fs.writeFileSync(
-    path.join(destDir, "project.json"),
-    JSON.stringify(
-      {
-        uuid: newProject.id,
-        name: newProject.name,
-        description: newProject.description,
+  const duplicate = await db.transaction(async (tx) => {
+    const [newProject] = await tx
+      .insert(projects)
+      .values({
+        name: newName,
+        description: project.description,
         path: newPath,
-      },
-      null,
-      2,
-    ),
-  );
+        filesystemRoot: project.filesystemRoot,
+        initialPrompt: project.initialPrompt,
+        embeddingsEnabled: project.embeddingsEnabled,
+        defaultAgent: project.defaultAgent,
+      })
+      .returning();
 
-  res.json(serializeProject(newProject));
+    const projectDocs = await tx
+      .select()
+      .from(documents)
+      .where(eq(documents.projectId, project.id));
+    for (const doc of projectDocs) {
+      const newDocPath = newPath + doc.path.substring(project.path.length);
+      const [copy] = await tx
+        .insert(documents)
+        .values({
+          projectId: newProject.id,
+          name: doc.name,
+          path: newDocPath,
+          content: doc.content,
+          directory: doc.directory,
+          createdBy: doc.createdBy,
+          lastEditedBy: doc.lastEditedBy,
+        })
+        .returning();
+      refreshDocumentFile(
+        copy,
+        safePathInside(`${newPath}/documents`, newDocPath),
+      );
+    }
+
+    const projectImages = await tx
+      .select()
+      .from(images)
+      .where(eq(images.projectId, project.id));
+    for (const img of projectImages) {
+      const newImgPath = newPath + img.path.substring(project.path.length);
+      await tx.insert(images).values({
+        projectId: newProject.id,
+        name: img.name,
+        path: newImgPath,
+        mimeType: img.mimeType,
+        createdBy: img.createdBy,
+        metadata: img.metadata,
+      });
+    }
+
+    writeProjectMetadata(newProject);
+
+    return newProject;
+  });
+  res.json(serializeProject(duplicate));
 });
 
 // ─── Destroy ───────────────────────────────────────────────
@@ -566,16 +520,10 @@ router.delete("/:id", async (req, res) => {
     return;
   }
 
-  const fullPath = path.join(os.homedir(), project.path);
-
-  if (getSetting("useTrash")) {
-    try {
-      await shell.trashItem(fullPath);
-    } catch {
-      // Directory might not exist
-    }
-  } else {
-    fs.rmSync(fullPath, { recursive: true, force: true });
+  const fullPath = safePathInside("Trident/Projects", project.path, false);
+  if (fs.lstatSync(fullPath, { throwIfNoEntry: false })) {
+    if (getSetting("useTrash")) await shell.trashItem(fullPath);
+    else fs.rmSync(fullPath, { recursive: true, force: true });
   }
 
   await db.delete(projects).where(eq(projects.id, req.params.id));

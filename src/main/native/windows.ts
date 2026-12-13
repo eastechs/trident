@@ -1,16 +1,10 @@
 import { BrowserWindow, app, shell } from "electron";
 import path from "path";
 
-const isDev = !app.isPackaged;
-const SERVER_PORT = 19274;
-
-// Origins that count as "inside the app". Anything else opens in the user's
-// default browser — see attachExternalLinkHandlers.
-const ALLOWED_HTTP_ORIGINS = new Set([
-  "http://localhost:5173",
-  `http://localhost:${SERVER_PORT}`,
-  `http://127.0.0.1:${SERVER_PORT}`,
-]);
+export const SERVER_PORT = 19274;
+export const rendererOrigin = app.isPackaged
+  ? `http://127.0.0.1:${SERVER_PORT}`
+  : "http://localhost:5173";
 
 // Protocols we're willing to hand to shell.openExternal. Anything else is
 // dropped silently — the markdown sanitizer already strips javascript:/data:
@@ -33,10 +27,6 @@ export function getMainWindow(): BrowserWindow | null {
   return mainWindow;
 }
 
-function baseUrl(): string {
-  return isDev ? "http://localhost:5173" : `http://localhost:${SERVER_PORT}`;
-}
-
 // Route every link click that targets something other than the SPA itself out
 // to the user's default browser. Without this, Electron navigates the
 // BrowserWindow itself when the user clicks a markdown link in chat (or any
@@ -49,7 +39,7 @@ export function attachExternalLinkHandlers(win: BrowserWindow): void {
   const isInternalUrl = (url: string): boolean => {
     if (url === "" || url === "about:blank") return true;
     try {
-      return ALLOWED_HTTP_ORIGINS.has(new URL(url).origin);
+      return new URL(url).origin === rendererOrigin;
     } catch {
       return false;
     }
@@ -104,7 +94,7 @@ export function openSecondaryWindow(
   });
 
   attachExternalLinkHandlers(win);
-  win.loadURL(`${baseUrl()}${route}`);
+  win.loadURL(`${rendererOrigin}${route}`);
   secondaryWindows.set(key, win);
   win.on("closed", () => secondaryWindows.delete(key));
 }
@@ -146,7 +136,7 @@ export function openAboutWindow(): void {
   attachExternalLinkHandlers(win);
   win.setMenu(null);
   win.loadURL(
-    `${baseUrl()}/about?version=${encodeURIComponent(app.getVersion())}`,
+    `${rendererOrigin}/about?version=${encodeURIComponent(app.getVersion())}`,
   );
   secondaryWindows.set(key, win);
   win.on("closed", () => secondaryWindows.delete(key));
